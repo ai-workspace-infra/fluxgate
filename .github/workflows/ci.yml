@@ -7,14 +7,68 @@ on:
   pull_request:
     branches: [ "main" ]
   workflow_dispatch:
+    inputs:
+      verify_vault_only:
+        description: Verify Vault OIDC and mirror/dispatch secrets only (skip build & release)
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
   packages: write
 
 jobs:
+  verify-vault:
+    name: Verify Vault OIDC
+    if: github.event_name == 'workflow_dispatch' && inputs.verify_vault_only
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Load Vault mirror & dispatch secrets
+        id: vault
+        uses: hashicorp/vault-action@v4
+        with:
+          url: https://vault.svc.plus
+          method: jwt
+          role: github-actions-fluxgate
+          jwtGithubAudience: vault
+          secrets: |
+            kv/data/prod/platform/storage/cloudflare-r2 access_key_id | R2_ACCESS_KEY_ID ;
+            kv/data/prod/platform/storage/cloudflare-r2 secret_access_key | R2_SECRET_ACCESS_KEY ;
+            kv/data/prod/platform/storage/cloudflare-r2 bucket | R2_BUCKET ;
+            kv/data/prod/platform/storage/cloudflare-r2 endpoint | R2_ENDPOINT ;
+            kv/data/prod/platform/storage/aliyun-oss access_key_id | OSS_ACCESS_KEY_ID ;
+            kv/data/prod/platform/storage/aliyun-oss access_key_secret | OSS_ACCESS_KEY_SECRET ;
+            kv/data/prod/platform/storage/aliyun-oss bucket | OSS_BUCKET ;
+            kv/data/prod/platform/storage/aliyun-oss endpoint | OSS_ENDPOINT ;
+            kv/data/prod/platform/distribution/dispatch-token token | DISPATCH_TOKEN ;
+      - name: Confirm required secrets are present (values hidden)
+        env:
+          R2_ACCESS_KEY_ID: ${{ steps.vault.outputs.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ steps.vault.outputs.R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ steps.vault.outputs.R2_BUCKET }}
+          R2_ENDPOINT: ${{ steps.vault.outputs.R2_ENDPOINT }}
+          OSS_ACCESS_KEY_ID: ${{ steps.vault.outputs.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ steps.vault.outputs.OSS_ACCESS_KEY_SECRET }}
+          OSS_BUCKET: ${{ steps.vault.outputs.OSS_BUCKET }}
+          OSS_ENDPOINT: ${{ steps.vault.outputs.OSS_ENDPOINT }}
+          DISPATCH_TOKEN: ${{ steps.vault.outputs.DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          for k in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY R2_BUCKET R2_ENDPOINT OSS_ACCESS_KEY_ID OSS_ACCESS_KEY_SECRET OSS_BUCKET OSS_ENDPOINT DISPATCH_TOKEN; do
+            if [ -z "${!k:-}" ]; then
+              echo "MISSING: $k"
+              exit 1
+            fi
+            echo "OK: $k (present)"
+          done
+
   build:
     name: Build & Test (${{ matrix.target_name }})
+    if: !(github.event_name == 'workflow_dispatch' && inputs.verify_vault_only)
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false

@@ -57,7 +57,7 @@ if [[ -n "${DISPATCH_TOKEN:-}" ]]; then
   curl -fsSL -X POST \
     -H "Accept: application/vnd.github+json" \
     -H "Authorization: Bearer ${DISPATCH_TOKEN}" \
-    https://api.github.com/repos/ai-workspace-lab/distribution/dispatches \
+    https://api.github.com/repos/shipyard-kit/distribution/dispatches \
     -d "{\"event_type\":\"product-release\",\"client_payload\":{\"product\":\"${PRODUCT}\",\"tag\":\"${TAG}\",\"channel\":\"${CHANNEL}\"}}"
 else
   echo "Skipping distribution dispatch (DISPATCH_TOKEN not set)"
