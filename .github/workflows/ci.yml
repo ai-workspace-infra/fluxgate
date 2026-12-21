@@ -68,7 +68,7 @@ jobs:
 
   build:
     name: Build & Test (${{ matrix.target_name }})
-    if: !(github.event_name == 'workflow_dispatch' && inputs.verify_vault_only)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.verify_vault_only) }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
