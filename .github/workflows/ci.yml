@@ -179,7 +179,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ghcr.io/ai-workspace-xstream/fluxgate
+          images: ghcr.io/ai-workspace-infra/fluxgate
           tags: |
             type=ref,event=branch
             type=ref,event=tag
@@ -202,7 +202,7 @@ jobs:
         run: |
           helm registry login ghcr.io --username "${{ github.actor }}" --password "${{ secrets.GITHUB_TOKEN }}"
           helm package charts/fluxgate --destination /tmp/charts
-          helm push /tmp/charts/fluxgate-*.tgz oci://ghcr.io/ai-workspace-xstream/charts
+          helm push /tmp/charts/fluxgate-*.tgz oci://ghcr.io/ai-workspace-infra/charts
 
   release:
     name: Publish Multi-Arch GitHub Release
