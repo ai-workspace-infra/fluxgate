@@ -887,6 +887,67 @@ impl Parser {
 
     fn parse_named_matcher(&self, name: String, cursor: &mut TokenCursor) -> Result<NamedMatcher> {
         let mut paths = Vec::new();
+        let mut headers = Vec::new();
+        let mut cookies = Vec::new();
+
+        fn parse_matcher_clause(
+            matcher_type: &str,
+            cursor: &mut TokenCursor,
+            paths: &mut Vec<String>,
+            headers: &mut Vec<HeaderMatcher>,
+            cookies: &mut Vec<CookieMatcher>,
+        ) -> Result<()> {
+            match matcher_type {
+                "path" => {
+                    while let Some(k) = cursor.peek_kind() {
+                        if *k == TokenKind::Newline || *k == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(p) = k {
+                            paths.push(p.clone());
+                            cursor.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                "header" => {
+                    let h_name = cursor.expect_word("header matcher name")?.kind_word();
+                    let h_val = cursor.expect_word("header matcher value")?.kind_word();
+                    headers.push(HeaderMatcher {
+                        name: h_name,
+                        value: h_val,
+                    });
+                }
+                "cookie" => {
+                    let c_tok = cursor.expect_word("cookie matcher (name=value or name value)")?;
+                    let raw = c_tok.kind_word();
+                    if let Some((cn, cv)) = raw.split_once('=') {
+                        let cn = cn.trim();
+                        if cn.is_empty() {
+                            return Err(FluxgateError::ConfigSyntax {
+                                file: c_tok.file,
+                                line: c_tok.line,
+                                msg: format!("Invalid cookie matcher '{}': empty cookie name", raw),
+                            });
+                        }
+                        cookies.push(CookieMatcher {
+                            name: cn.to_string(),
+                            value: cv.trim().to_string(),
+                        });
+                    } else {
+                        let cv = cursor.expect_word("cookie matcher value")?.kind_word();
+                        cookies.push(CookieMatcher {
+                            name: raw,
+                            value: cv,
+                        });
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
         if cursor.peek_kind() == Some(&TokenKind::OpenBrace) {
             cursor.next(); // consume '{'
             while let Some(k) = cursor.peek_kind() {
@@ -899,43 +960,33 @@ impl Parser {
                     continue;
                 }
                 if let TokenKind::Word(w) = k {
-                    if w == "path" {
-                        cursor.next();
-                        while let Some(sub_k) = cursor.peek_kind() {
-                            if *sub_k == TokenKind::Newline || *sub_k == TokenKind::CloseBrace {
-                                break;
-                            }
-                            if let TokenKind::Word(p) = sub_k {
-                                paths.push(p.clone());
-                                cursor.next();
-                            } else {
-                                break;
-                            }
-                        }
-                    } else {
-                        cursor.next();
-                    }
+                    let clause = w.clone();
+                    cursor.next();
+                    parse_matcher_clause(&clause, cursor, &mut paths, &mut headers, &mut cookies)?;
+                } else {
+                    cursor.next();
                 }
             }
         } else {
-            // single line matcher: @xhttp_root path /split
-            let matcher_type = cursor.expect_word("matcher type (e.g. path)")?.kind_word();
-            if matcher_type == "path" {
-                while let Some(k) = cursor.peek_kind() {
-                    if *k == TokenKind::Newline || *k == TokenKind::CloseBrace {
-                        break;
-                    }
-                    if let TokenKind::Word(p) = k {
-                        paths.push(p.clone());
-                        cursor.next();
-                    } else {
-                        break;
-                    }
-                }
-            }
+            // single line matcher: @xhttp_root path /split | @canary header X-Canary 1 | @canary cookie canary=1
+            let matcher_type = cursor
+                .expect_word("matcher type (path|header|cookie)")?
+                .kind_word();
+            parse_matcher_clause(
+                &matcher_type,
+                cursor,
+                &mut paths,
+                &mut headers,
+                &mut cookies,
+            )?;
         }
 
-        Ok(NamedMatcher { name, paths })
+        Ok(NamedMatcher {
+            name,
+            paths,
+            headers,
+            cookies,
+        })
     }
 
     fn parse_inner_directives(&self, cursor: &mut TokenCursor) -> Result<Vec<Directive>> {

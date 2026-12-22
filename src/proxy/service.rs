@@ -299,8 +299,9 @@ impl ProxyHttp for FluxgateProxy {
         }
 
         let original_uri = session.req_header().uri.clone();
+        let req_headers = session.req_header().headers.clone();
         let router = self.router.load();
-        match router.resolve(&host, &original_uri) {
+        match router.resolve_with_headers(&host, &original_uri, Some(&req_headers)) {
             RouteResolution::Respond { status, body } => {
                 ctx.route_label = "static";
                 Self::send_static_response(session, status, &body).await
@@ -497,6 +498,7 @@ impl ProxyHttp for FluxgateProxy {
     ) -> pingora::Result<()> {
         if let Some(up_name) = &ctx.hybrid_upstream_name {
             upstream_response.insert_header("X-Fluxgate-Upstream", up_name)?;
+            upstream_response.insert_header("X-Canary-Upstream", up_name)?;
             if ctx.hybrid_used_fallback {
                 upstream_response.insert_header(
                     "X-Fluxgate-Fallback",
