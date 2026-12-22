@@ -297,7 +297,10 @@ console.svc.plus {
 
     // 5. Exact cookie canary=1 (among multiple cookies) -> Fly.io canary
     let mut ch = http::HeaderMap::new();
-    ch.insert("Cookie", "session=abc; canary=1; theme=dark".parse().unwrap());
+    ch.insert(
+        "Cookie",
+        "session=abc; canary=1; theme=dark".parse().unwrap(),
+    );
     match router.resolve_with_headers(
         "console.svc.plus",
         &"/products/xconnect".parse().unwrap(),
@@ -332,6 +335,9 @@ console.svc.plus {
                 )
             );
         }
-        other => panic!("expected VPS master pod for cookie canary=10, got {:?}", other),
+        other => panic!(
+            "expected VPS master pod for cookie canary=10, got {:?}",
+            other
+        ),
     }
 }
