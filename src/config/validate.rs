@@ -197,7 +197,25 @@ fn validate_site(
         ));
     }
 
-    // Collect available named matchers
+    // Collect and validate named matchers
+    for m in &site.matchers {
+        for hm in &m.headers {
+            if hm.name.trim().is_empty() || hm.name.chars().any(char::is_whitespace) {
+                return Err(FluxgateError::ConfigValidation(format!(
+                    "Invalid header matcher name '{}' in matcher '{}'",
+                    hm.name, m.name
+                )));
+            }
+        }
+        for cm in &m.cookies {
+            if cm.name.trim().is_empty() || cm.name.chars().any(char::is_whitespace) {
+                return Err(FluxgateError::ConfigValidation(format!(
+                    "Invalid cookie matcher name '{}' in matcher '{}'",
+                    cm.name, m.name
+                )));
+            }
+        }
+    }
     let matcher_names: HashSet<&str> = site.matchers.iter().map(|m| m.name.as_str()).collect();
 
     // Validate TLS config if present

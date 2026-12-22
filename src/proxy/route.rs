@@ -12,10 +12,67 @@ pub struct CompiledRouter {
 }
 
 #[derive(Debug, Clone)]
+pub struct CompiledMatcher {
+    pub paths: Vec<String>,
+    pub headers: Vec<HeaderMatcher>,
+    pub cookies: Vec<CookieMatcher>,
+}
+
+impl CompiledMatcher {
+    fn from_named(m: &NamedMatcher) -> Self {
+        Self {
+            paths: m.paths.clone(),
+            headers: m.headers.clone(),
+            cookies: m.cookies.clone(),
+        }
+    }
+
+    pub fn matches(&self, req_path: &str, headers: Option<&http::HeaderMap>) -> bool {
+        if !self.paths.is_empty() && !paths_match(req_path, &self.paths) {
+            return false;
+        }
+        if !self.headers.is_empty() {
+            let Some(hmap) = headers else {
+                return false;
+            };
+            if !self.headers.iter().all(|expected| {
+                hmap.get_all(expected.name.as_str())
+                    .iter()
+                    .any(|val| val.to_str().is_ok_and(|s| s.trim() == expected.value))
+            }) {
+                return false;
+            }
+        }
+        if !self.cookies.is_empty() {
+            let Some(hmap) = headers else {
+                return false;
+            };
+            if !self.cookies.iter().all(|expected| {
+                hmap.get_all(http::header::COOKIE)
+                    .iter()
+                    .filter_map(|v| v.to_str().ok())
+                    .any(|cookie_header| cookie_header_matches(cookie_header, expected))
+            }) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn cookie_header_matches(cookie_header: &str, expected: &CookieMatcher) -> bool {
+    cookie_header.split(';').any(|pair| {
+        pair.trim()
+            .split_once('=')
+            .is_some_and(|(name, val)| name.trim() == expected.name && val.trim() == expected.value)
+    })
+}
+
+#[derive(Debug, Clone)]
 pub struct CompiledSite {
     pub hosts: Vec<String>,
     pub tls: Option<TlsConfig>,
-    pub matchers: HashMap<String, Vec<String>>,
+    pub matchers: HashMap<String, CompiledMatcher>,
     pub pre_rewrites: Vec<CompiledRewrite>,
     pub routes: Vec<CompiledRouteBlock>,
     pub fallback: Option<RespondConfig>,
@@ -23,7 +80,7 @@ pub struct CompiledSite {
 
 #[derive(Debug, Clone)]
 pub struct CompiledRewrite {
-    pub matcher_paths: Option<Vec<String>>,
+    pub matcher: Option<CompiledMatcher>,
     pub target: String,
 }
 
@@ -38,7 +95,7 @@ pub struct CompiledRouteBlock {
 #[derive(Debug, Clone)]
 pub enum RouteBlockKind {
     HandlePath { prefix: String },
-    Handle { matcher_paths: Option<Vec<String>> },
+    Handle { matcher: Option<CompiledMatcher> },
 }
 
 #[derive(Debug, Clone)]
@@ -99,19 +156,29 @@ impl CompiledRouter {
 
     /// Resolve an incoming request (host + URI) into a concrete proxy or respond decision.
     pub fn resolve(&self, host: &str, original_uri: &Uri) -> RouteResolution {
+        self.resolve_with_headers(host, original_uri, None)
+    }
+
+    /// Resolve an incoming request (host + URI + optional headers for header/cookie matchers).
+    pub fn resolve_with_headers(
+        &self,
+        host: &str,
+        original_uri: &Uri,
+        headers: Option<&http::HeaderMap>,
+    ) -> RouteResolution {
         let Some(site) = self.find_site(host) else {
             return RouteResolution::NotFound;
         };
-        site.resolve(original_uri)
+        site.resolve_with_headers(original_uri, headers)
     }
 }
 
 impl CompiledSite {
     fn compile(site: &SiteConfig) -> Self {
-        let matchers: HashMap<String, Vec<String>> = site
+        let matchers: HashMap<String, CompiledMatcher> = site
             .matchers
             .iter()
-            .map(|m| (m.name.clone(), m.paths.clone()))
+            .map(|m| (m.name.clone(), CompiledMatcher::from_named(m)))
             .collect();
 
         let mut pre_rewrites = Vec::new();
@@ -121,11 +188,11 @@ impl CompiledSite {
         for directive in &site.directives {
             match directive {
                 Directive::Rewrite { matcher, target } => {
-                    let matcher_paths = matcher
+                    let compiled_matcher = matcher
                         .as_ref()
                         .and_then(|name| matchers.get(name).cloned());
                     pre_rewrites.push(CompiledRewrite {
-                        matcher_paths,
+                        matcher: compiled_matcher,
                         target: target.clone(),
                     });
                 }
@@ -143,20 +210,21 @@ impl CompiledSite {
                     matcher,
                     directives,
                 } => {
-                    let matcher_paths = matcher
+                    let compiled_matcher = matcher
                         .as_ref()
                         .and_then(|name| matchers.get(name).cloned());
-                    if let Some(block) =
-                        compile_block(RouteBlockKind::Handle { matcher_paths }, directives)
-                    {
+                    if let Some(block) = compile_block(
+                        RouteBlockKind::Handle {
+                            matcher: compiled_matcher,
+                        },
+                        directives,
+                    ) {
                         routes.push(block);
                     }
                 }
                 Directive::ReverseProxy(rp) => {
                     routes.push(CompiledRouteBlock {
-                        kind: RouteBlockKind::Handle {
-                            matcher_paths: None,
-                        },
+                        kind: RouteBlockKind::Handle { matcher: None },
                         query_removals: Vec::new(),
                         inner_rewrites: Vec::new(),
                         action: RouteAction::ReverseProxy(rp.clone()),
@@ -164,9 +232,7 @@ impl CompiledSite {
                 }
                 Directive::HybridProxy(hp) => {
                     routes.push(CompiledRouteBlock {
-                        kind: RouteBlockKind::Handle {
-                            matcher_paths: None,
-                        },
+                        kind: RouteBlockKind::Handle { matcher: None },
                         query_removals: Vec::new(),
                         inner_rewrites: Vec::new(),
                         action: RouteAction::HybridProxy(Arc::new(CompiledHybridPool::compile(hp))),
@@ -190,14 +256,22 @@ impl CompiledSite {
     }
 
     pub fn resolve(&self, original_uri: &Uri) -> RouteResolution {
+        self.resolve_with_headers(original_uri, None)
+    }
+
+    pub fn resolve_with_headers(
+        &self,
+        original_uri: &Uri,
+        headers: Option<&http::HeaderMap>,
+    ) -> RouteResolution {
         let mut current_path = original_uri.path().to_string();
         let mut current_query = original_uri.query().map(|q| q.to_string());
         let mut uri_mutated = false;
 
         // Step 1: Apply top-level rewrites (e.g. `rewrite @xhttp_root /split/`)
         for rw in &self.pre_rewrites {
-            let matched = match &rw.matcher_paths {
-                Some(paths) => paths_match(&current_path, paths),
+            let matched = match &rw.matcher {
+                Some(m) => m.matches(&current_path, headers),
                 None => true,
             };
             if matched && current_path != rw.target {
@@ -212,8 +286,8 @@ impl CompiledSite {
                 RouteBlockKind::HandlePath { prefix } => {
                     path_matches_pattern(&current_path, prefix)
                 }
-                RouteBlockKind::Handle { matcher_paths } => match matcher_paths {
-                    Some(paths) => paths_match(&current_path, paths),
+                RouteBlockKind::Handle { matcher } => match matcher {
+                    Some(m) => m.matches(&current_path, headers),
                     None => true,
                 },
             };

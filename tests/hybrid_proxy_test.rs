@@ -190,3 +190,154 @@ api.svc.plus {
         err
     );
 }
+
+#[test]
+fn test_exact_header_and_cookie_canary_matchers() {
+    let cfg_text = r#"
+console.svc.plus {
+    @canary_header {
+        path /products /products/* /api/ping
+        header X-Canary 1
+    }
+
+    @canary_cookie cookie canary=1
+
+    handle @canary_header {
+        hybrid_proxy {
+            upstream external_canary https://canary-ephemeral.run.app {
+                weight 100
+                rewrite_host canary-ephemeral.run.app
+                sni canary-ephemeral.run.app
+            }
+            upstream console_master_pod http://web-saas-console.web-saas-prod.svc.cluster.local:80 {
+                weight 0
+                role fallback
+            }
+        }
+    }
+
+    handle @canary_cookie {
+        reverse_proxy https://canary-fly.fly.dev
+    }
+
+    handle {
+        reverse_proxy http://web-saas-console.web-saas-prod.svc.cluster.local:80
+    }
+}
+"#;
+    let mut tmp = NamedTempFile::new().unwrap();
+    tmp.write_all(cfg_text.as_bytes()).unwrap();
+
+    let cfg = load_config_with_options(
+        tmp.path(),
+        ValidateOptions {
+            offline: true,
+            strict_gitops: true,
+        },
+    )
+    .expect("header/cookie canary matcher config should validate");
+
+    let router = CompiledRouter::compile(&cfg);
+
+    // 1. Default request without header or cookie -> VPS master pod
+    match router.resolve_with_headers("console.svc.plus", &"/api/ping".parse().unwrap(), None) {
+        RouteResolution::Proxy { upstream, .. } => {
+            assert_eq!(
+                upstream,
+                UpstreamTarget::Tcp(
+                    "web-saas-console.web-saas-prod.svc.cluster.local:80".to_string()
+                )
+            );
+        }
+        other => panic!("expected VPS master pod, got {:?}", other),
+    }
+
+    // 2. Matching path + exact X-Canary: 1 header -> external_canary pool
+    let mut h = http::HeaderMap::new();
+    h.insert("X-Canary", "1".parse().unwrap());
+    match router.resolve_with_headers("console.svc.plus", &"/api/ping".parse().unwrap(), Some(&h)) {
+        RouteResolution::HybridProxy { pool, .. } => {
+            assert_eq!(pool.upstreams[0].name, "external_canary");
+            assert_eq!(pool.upstreams[1].name, "console_master_pod");
+        }
+        other => panic!("expected external_canary hybrid pool, got {:?}", other),
+    }
+
+    // 3. Matching header on non-canary path -> falls through to VPS master pod
+    match router.resolve_with_headers("console.svc.plus", &"/panel".parse().unwrap(), Some(&h)) {
+        RouteResolution::Proxy { upstream, .. } => {
+            assert_eq!(
+                upstream,
+                UpstreamTarget::Tcp(
+                    "web-saas-console.web-saas-prod.svc.cluster.local:80".to_string()
+                )
+            );
+        }
+        other => panic!("expected VPS master pod for /panel, got {:?}", other),
+    }
+
+    // 4. Wrong header value -> VPS master pod
+    let mut bad_h = http::HeaderMap::new();
+    bad_h.insert("X-Canary", "0".parse().unwrap());
+    match router.resolve_with_headers(
+        "console.svc.plus",
+        &"/api/ping".parse().unwrap(),
+        Some(&bad_h),
+    ) {
+        RouteResolution::Proxy { upstream, .. } => {
+            assert_eq!(
+                upstream,
+                UpstreamTarget::Tcp(
+                    "web-saas-console.web-saas-prod.svc.cluster.local:80".to_string()
+                )
+            );
+        }
+        other => panic!("expected VPS master pod for X-Canary=0, got {:?}", other),
+    }
+
+    // 5. Exact cookie canary=1 (among multiple cookies) -> Fly.io canary
+    let mut ch = http::HeaderMap::new();
+    ch.insert(
+        "Cookie",
+        "session=abc; canary=1; theme=dark".parse().unwrap(),
+    );
+    match router.resolve_with_headers(
+        "console.svc.plus",
+        &"/products/xconnect".parse().unwrap(),
+        Some(&ch),
+    ) {
+        RouteResolution::Proxy { upstream, .. } => {
+            assert_eq!(
+                upstream,
+                UpstreamTarget::Https {
+                    addr: "canary-fly.fly.dev:443".to_string(),
+                    sni: "canary-fly.fly.dev".to_string(),
+                    rewrite_host: Some("canary-fly.fly.dev".to_string()),
+                }
+            );
+        }
+        other => panic!("expected canary-fly for cookie canary=1, got {:?}", other),
+    }
+
+    // 6. Partial cookie value canary=10 must NOT match canary=1
+    let mut bad_ch = http::HeaderMap::new();
+    bad_ch.insert("Cookie", "canary=10".parse().unwrap());
+    match router.resolve_with_headers(
+        "console.svc.plus",
+        &"/products/xconnect".parse().unwrap(),
+        Some(&bad_ch),
+    ) {
+        RouteResolution::Proxy { upstream, .. } => {
+            assert_eq!(
+                upstream,
+                UpstreamTarget::Tcp(
+                    "web-saas-console.web-saas-prod.svc.cluster.local:80".to_string()
+                )
+            );
+        }
+        other => panic!(
+            "expected VPS master pod for cookie canary=10, got {:?}",
+            other
+        ),
+    }
+}

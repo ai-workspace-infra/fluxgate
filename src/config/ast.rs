@@ -149,10 +149,24 @@ pub enum DnsProviderConfig {
     },
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderMatcher {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CookieMatcher {
+    pub name: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct NamedMatcher {
     pub name: String,
     pub paths: Vec<String>,
+    pub headers: Vec<HeaderMatcher>,
+    pub cookies: Vec<CookieMatcher>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
