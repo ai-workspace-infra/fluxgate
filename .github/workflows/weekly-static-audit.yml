@@ -1,0 +1,46 @@
+# Weekly analyze-only static audit workflow (tracks @main of shipyard-kit/.github).
+# NEVER modifies, commits, or pushes repository files.
+
+name: Weekly Static Audit
+
+on:
+  schedule:
+    - cron: "21 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      report_week:
+        description: "Optional ISO week override (YYYY-Www)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: weekly-static-audit-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  audit:
+    uses: shipyard-kit/.github/.github/workflows/reusable-static-audit.yml@main
+    with:
+      stack: multi
+      repo_label: ${{ github.repository }}
+      opengrep_rules_ref: main
+      enable_knip: false
+      enable_deadcode: false
+      enable_golangci: false
+      enable_jscpd: true
+      enable_depcruise: false
+      enable_opengrep: true
+      enable_sqlfluff: false
+      enable_squawk: false
+      enable_kubelinter: false
+      enable_flux_local: false
+      enable_db_readonly: false
+      fetch_days: 95
+      upsert_issue: true
+      issue_label: tech-debt-audit
+      report_week: ${{ inputs.report_week || '' }}
