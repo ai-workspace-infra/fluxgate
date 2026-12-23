@@ -220,3 +220,10 @@ sudo systemctl enable --now caddy   # or haproxy
 - Network engine inspired by [Cloudflare Pingora](https://github.com/cloudflare/pingora).
 - Configuration philosophy inspired by [Caddy Server](https://github.com/caddyserver/caddy) and its elegant Caddyfile design.
 - Issues, PRs, and real-world optimization stories on lightweight edge servers are always welcome!
+
+## License
+
+`Apache-2.0 AND LicenseRef-MITNC-1.0`
+
+- Primary license: [Apache-2.0](LICENSE)
+- Supplemental addendum: [LICENSE-MITNC-1.0](LICENSE-MITNC-1.0) (NO CLAUDE License / `MITNC-1.0`, referencing <https://github.com/the-shop/mitnc>; applies to Cloud Neutral Infra original works and modifications only while preserving upstream/third-party notices).
