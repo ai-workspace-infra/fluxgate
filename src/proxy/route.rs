@@ -1,4 +1,5 @@
 use crate::config::ast::*;
+use crate::filters::{CompiledOidcJwks, CompiledSurfaceGuard};
 use crate::hybrid::CompiledHybridPool;
 use crate::proxy::rewrite::{rebuild_uri, remove_query_param, strip_path_prefix};
 use http::Uri;
@@ -74,6 +75,8 @@ pub struct CompiledSite {
     pub tls: Option<TlsConfig>,
     pub matchers: HashMap<String, CompiledMatcher>,
     pub pre_rewrites: Vec<CompiledRewrite>,
+    pub surface_guard: Option<CompiledSurfaceGuard>,
+    pub oidc_jwks: Option<Arc<CompiledOidcJwks>>,
     pub routes: Vec<CompiledRouteBlock>,
     pub fallback: Option<RespondConfig>,
 }
@@ -89,6 +92,8 @@ pub struct CompiledRouteBlock {
     pub kind: RouteBlockKind,
     pub query_removals: Vec<String>,
     pub inner_rewrites: Vec<String>,
+    pub surface_guard: Option<CompiledSurfaceGuard>,
+    pub oidc_jwks: Option<Arc<CompiledOidcJwks>>,
     pub action: RouteAction,
 }
 
@@ -107,6 +112,10 @@ pub enum RouteAction {
 
 #[derive(Debug, Clone)]
 pub enum RouteResolution {
+    Forbidden {
+        path: String,
+        matched_prefix: String,
+    },
     Proxy {
         upstream: UpstreamTarget,
         flush_immediately: bool,
@@ -182,11 +191,23 @@ impl CompiledSite {
             .collect();
 
         let mut pre_rewrites = Vec::new();
+        let mut surface_guard_cfg: Option<SurfaceGuardConfig> = None;
+        let mut oidc_jwks: Option<Arc<CompiledOidcJwks>> = None;
         let mut routes = Vec::new();
         let mut fallback = None;
 
         for directive in &site.directives {
             match directive {
+                Directive::SurfaceGuard(sg) => {
+                    let merged = surface_guard_cfg.get_or_insert_with(SurfaceGuardConfig::default);
+                    if sg.preset.is_some() {
+                        merged.preset = sg.preset.clone();
+                    }
+                    merged.deny_prefixes.extend(sg.deny_prefixes.clone());
+                }
+                Directive::OidcJwks(jwks) => {
+                    oidc_jwks = Some(Arc::new(CompiledOidcJwks::compile(jwks)));
+                }
                 Directive::Rewrite { matcher, target } => {
                     let compiled_matcher = matcher
                         .as_ref()
@@ -227,6 +248,8 @@ impl CompiledSite {
                         kind: RouteBlockKind::Handle { matcher: None },
                         query_removals: Vec::new(),
                         inner_rewrites: Vec::new(),
+                        surface_guard: None,
+                        oidc_jwks: None,
                         action: RouteAction::ReverseProxy(rp.clone()),
                     });
                 }
@@ -235,6 +258,8 @@ impl CompiledSite {
                         kind: RouteBlockKind::Handle { matcher: None },
                         query_removals: Vec::new(),
                         inner_rewrites: Vec::new(),
+                        surface_guard: None,
+                        oidc_jwks: None,
                         action: RouteAction::HybridProxy(Arc::new(CompiledHybridPool::compile(hp))),
                     });
                 }
@@ -250,6 +275,10 @@ impl CompiledSite {
             tls: site.tls.clone(),
             matchers,
             pre_rewrites,
+            surface_guard: surface_guard_cfg
+                .as_ref()
+                .map(CompiledSurfaceGuard::compile),
+            oidc_jwks,
             routes,
             fallback,
         }
@@ -264,6 +293,16 @@ impl CompiledSite {
         original_uri: &Uri,
         headers: Option<&http::HeaderMap>,
     ) -> RouteResolution {
+        // Step 0: Site-level surface_guard evaluates BEFORE rewrites or upstream selection.
+        if let Some(guard) = &self.surface_guard {
+            if let Some(decision) = guard.check_path(original_uri.path()) {
+                return RouteResolution::Forbidden {
+                    path: decision.path,
+                    matched_prefix: decision.matched_prefix,
+                };
+            }
+        }
+
         let mut current_path = original_uri.path().to_string();
         let mut current_query = original_uri.query().map(|q| q.to_string());
         let mut uri_mutated = false;
@@ -301,6 +340,16 @@ impl CompiledSite {
                 if stripped != current_path {
                     current_path = stripped;
                     uri_mutated = true;
+                }
+            }
+
+            // Route-level surface_guard runs before inner rewrites and upstream selection.
+            if let Some(guard) = &route.surface_guard {
+                if let Some(decision) = guard.check_path(&current_path) {
+                    return RouteResolution::Forbidden {
+                        path: original_uri.path().to_string(),
+                        matched_prefix: decision.matched_prefix,
+                    };
                 }
             }
 
@@ -366,17 +415,71 @@ impl CompiledSite {
 
         RouteResolution::NotFound
     }
+
+    /// Return the route-level `oidc_jwks` filter (and effective route path) for the matched route, if any.
+    pub fn matched_route_oidc_jwks(
+        &self,
+        original_uri: &Uri,
+        headers: Option<&http::HeaderMap>,
+    ) -> Option<(Arc<CompiledOidcJwks>, String)> {
+        let mut current_path = original_uri.path().to_string();
+        for rw in &self.pre_rewrites {
+            let matched = match &rw.matcher {
+                Some(m) => m.matches(&current_path, headers),
+                None => true,
+            };
+            if matched && current_path != rw.target {
+                current_path = rw.target.clone();
+            }
+        }
+
+        for route in &self.routes {
+            let matched = match &route.kind {
+                RouteBlockKind::HandlePath { prefix } => {
+                    path_matches_pattern(&current_path, prefix)
+                }
+                RouteBlockKind::Handle { matcher } => match matcher {
+                    Some(m) => m.matches(&current_path, headers),
+                    None => true,
+                },
+            };
+            if !matched {
+                continue;
+            }
+            if let RouteBlockKind::HandlePath { prefix } = &route.kind {
+                current_path = strip_path_prefix(&current_path, prefix);
+            }
+            return route
+                .oidc_jwks
+                .as_ref()
+                .map(|filter| (filter.clone(), current_path));
+        }
+
+        None
+    }
 }
 
 fn compile_block(kind: RouteBlockKind, directives: &[Directive]) -> Option<CompiledRouteBlock> {
     let mut query_removals = Vec::new();
     let mut inner_rewrites = Vec::new();
+    let mut surface_guard_cfg: Option<SurfaceGuardConfig> = None;
+    let mut oidc_jwks: Option<Arc<CompiledOidcJwks>> = None;
     let mut action = None;
 
     for d in directives {
         match d {
             Directive::UriQueryRemove { param } => query_removals.push(param.clone()),
             Directive::Rewrite { target, .. } => inner_rewrites.push(target.clone()),
+            Directive::SurfaceGuard(sg) => {
+                let merged = surface_guard_cfg.get_or_insert_with(SurfaceGuardConfig::default);
+                if sg.preset.is_some() {
+                    merged.preset = sg.preset.clone();
+                }
+                merged.deny_prefixes.extend(sg.deny_prefixes.clone());
+            }
+            Directive::OidcJwks(jwks) => {
+                oidc_jwks = Some(Arc::new(CompiledOidcJwks::compile(jwks)));
+            }
             Directive::ReverseProxy(rp) => action = Some(RouteAction::ReverseProxy(rp.clone())),
             Directive::HybridProxy(hp) => {
                 action = Some(RouteAction::HybridProxy(Arc::new(
@@ -392,6 +495,10 @@ fn compile_block(kind: RouteBlockKind, directives: &[Directive]) -> Option<Compi
         kind,
         query_removals,
         inner_rewrites,
+        surface_guard: surface_guard_cfg
+            .as_ref()
+            .map(CompiledSurfaceGuard::compile),
+        oidc_jwks,
         action: act,
     })
 }

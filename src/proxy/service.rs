@@ -2,6 +2,7 @@ use crate::config::{
     SecretRef, StickyKeySpec, TransportConfig, UpstreamTarget, DEFAULT_CONNECT_TIMEOUT_MS,
     DEFAULT_READ_TIMEOUT_SECS,
 };
+use crate::filters::{build_error_envelope_json, resolve_request_id, AuthOutcome};
 use crate::hybrid::CompiledHybridUpstream;
 use crate::metrics::MetricsRegistry;
 use crate::proxy::route::{uds_path_string, CompiledRouter, RouteResolution};
@@ -193,6 +194,26 @@ impl FluxgateProxy {
         session.write_response_body(Some(bytes), true).await?;
         Ok(true)
     }
+
+    async fn send_json_error_response(
+        session: &mut Session,
+        status: u16,
+        request_id: &str,
+        www_authenticate: Option<&str>,
+        body: &str,
+    ) -> pingora::Result<bool> {
+        let mut resp = ResponseHeader::build(status, Some(4))?;
+        let bytes = Bytes::copy_from_slice(body.as_bytes());
+        resp.insert_header("Content-Type", "application/json")?;
+        resp.insert_header("X-Request-Id", request_id)?;
+        if let Some(challenge) = www_authenticate {
+            resp.insert_header("WWW-Authenticate", challenge)?;
+        }
+        resp.insert_header("Content-Length", bytes.len().to_string())?;
+        session.write_response_header(Box::new(resp), false).await?;
+        session.write_response_body(Some(bytes), true).await?;
+        Ok(true)
+    }
 }
 
 fn response_header_matches_any(headers: &http::HeaderMap, configured: &[(String, String)]) -> bool {
@@ -312,8 +333,86 @@ impl ProxyHttp for FluxgateProxy {
 
         let original_uri = session.req_header().uri.clone();
         let req_headers = session.req_header().headers.clone();
-        let router = self.router.load();
-        match router.resolve_with_headers(&host, &original_uri, Some(&req_headers)) {
+        let req_id = resolve_request_id(&req_headers);
+
+        // Snapshot route decision & filter handles without holding ArcSwap guard across `.await`.
+        let (site_oidc, route_oidc, resolution) = {
+            let router = self.router.load();
+            match router.find_site(&host) {
+                Some(site) => (
+                    site.oidc_jwks.clone(),
+                    site.matched_route_oidc_jwks(&original_uri, Some(&req_headers)),
+                    site.resolve_with_headers(&original_uri, Some(&req_headers)),
+                ),
+                None => (None, None, RouteResolution::NotFound),
+            }
+        };
+
+        // Always enforce surface_guard denials (403) BEFORE oidc_jwks and upstream selection.
+        if let RouteResolution::Forbidden {
+            path,
+            matched_prefix,
+        } = &resolution
+        {
+            ctx.route_label = "surface_guard";
+            if let Some(m) = &self.metrics {
+                m.record_surface_guard_denied(&host, matched_prefix);
+            }
+            let body = build_error_envelope_json(
+                "surface_forbidden",
+                "requested surface path is forbidden",
+                false,
+                &req_id,
+                serde_json::json!({ "path": path }),
+            );
+            return Self::send_json_error_response(session, 403, &req_id, None, &body).await;
+        }
+
+        // Enforce site-level and route-level oidc_jwks offline JWT verification BEFORE upstream selection.
+        for (filter, path) in [
+            site_oidc.map(|f| (f, original_uri.path().to_string())),
+            route_oidc,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let (outcome, refresh_outcome) = filter.verify_request(&path, &req_headers).await;
+            if let (Some(m), Some(rf)) = (&self.metrics, refresh_outcome) {
+                m.record_oidc_jwks_refresh(&filter.issuer, rf.as_label());
+            }
+            match outcome {
+                AuthOutcome::Bypass => {}
+                AuthOutcome::Allow(_) => {
+                    if let Some(m) = &self.metrics {
+                        m.record_oidc_jwks_result(&host, "allow", "ok");
+                    }
+                }
+                AuthOutcome::Deny { reason, message } => {
+                    ctx.route_label = "oidc_jwks";
+                    if let Some(m) = &self.metrics {
+                        m.record_oidc_jwks_result(&host, "deny", reason);
+                    }
+                    let body = build_error_envelope_json(
+                        "unauthorized",
+                        message,
+                        false,
+                        &req_id,
+                        serde_json::json!({}),
+                    );
+                    return Self::send_json_error_response(
+                        session,
+                        401,
+                        &req_id,
+                        Some("Bearer"),
+                        &body,
+                    )
+                    .await;
+                }
+            }
+        }
+
+        match resolution {
+            RouteResolution::Forbidden { .. } => unreachable!(),
             RouteResolution::Respond { status, body } => {
                 ctx.route_label = "static";
                 Self::send_static_response(session, status, &body).await
