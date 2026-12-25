@@ -33,6 +33,7 @@ pub struct MetricsRegistry {
     requests_by_status: Mutex<HashMap<(String, String, u16), u64>>,
     latency_by_route: Mutex<HashMap<(String, String), RouteSeries>>,
     upstream_errors: Mutex<HashMap<String, u64>>,
+    hybrid_fallbacks: Mutex<HashMap<(String, String), u64>>,
     vault_sync: Mutex<HashMap<String, VaultMetricState>>,
     config_reload_success: AtomicI64,
     config_last_reload_unix: AtomicI64,
@@ -76,6 +77,7 @@ impl MetricsRegistry {
             requests_by_status: Mutex::new(HashMap::new()),
             latency_by_route: Mutex::new(HashMap::new()),
             upstream_errors: Mutex::new(HashMap::new()),
+            hybrid_fallbacks: Mutex::new(HashMap::new()),
             vault_sync: Mutex::new(HashMap::new()),
             config_reload_success: AtomicI64::new(1),
             config_last_reload_unix: AtomicI64::new(now_unix),
@@ -118,6 +120,13 @@ impl MetricsRegistry {
     pub fn record_upstream_error(&self, upstream: &str) {
         if let Ok(mut map) = self.upstream_errors.lock() {
             *map.entry(upstream.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_hybrid_fallback(&self, upstream: &str, reason: &str) {
+        if let Ok(mut map) = self.hybrid_fallbacks.lock() {
+            *map.entry((upstream.to_string(), reason.to_string()))
+                .or_insert(0) += 1;
         }
     }
 
@@ -265,6 +274,23 @@ impl MetricsRegistry {
                     out,
                     "fluxgate_upstream_errors_total{{upstream=\"{}\"}} {}",
                     escape_label(upstream),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_hybrid_fallback_total Total hybrid_proxy fallbacks triggered by upstream and reason."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_hybrid_fallback_total counter");
+        if let Ok(fbs) = self.hybrid_fallbacks.lock() {
+            for ((upstream, reason), count) in fbs.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_hybrid_fallback_total{{upstream=\"{}\",reason=\"{}\"}} {}",
+                    escape_label(upstream),
+                    escape_label(reason),
                     count
                 );
             }
