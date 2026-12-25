@@ -111,7 +111,8 @@ fn test_k3s_hybrid_example_validates_strict_gitops() {
         let sel = pool.select(None).unwrap();
         if sel.primary.name == "cf_worker" {
             cf_hits += 1;
-            assert_eq!(sel.fallback.unwrap().name, "go_origin");
+            assert_eq!(sel.fallbacks.len(), 1);
+            assert_eq!(sel.fallbacks[0].name, "go_origin");
         } else {
             go_hits += 1;
         }
