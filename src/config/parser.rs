@@ -861,6 +861,18 @@ impl Parser {
                     let jwks = self.parse_oidc_jwks(cursor, tok)?;
                     directives.push(Directive::OidcJwks(jwks));
                 }
+                "rate_limit" => {
+                    let rl = self.parse_rate_limit(cursor, tok)?;
+                    directives.push(Directive::RateLimit(rl));
+                }
+                "error_envelope" => {
+                    let ee = self.parse_error_envelope(cursor, tok)?;
+                    directives.push(Directive::ErrorEnvelope(ee));
+                }
+                "otel_trace" => {
+                    let ot = self.parse_otel_trace(cursor, tok)?;
+                    directives.push(Directive::OtelTrace(ot));
+                }
                 "respond" => {
                     let body = cursor.expect_word("respond body")?.kind_word();
                     let status = if let Some(TokenKind::Word(s)) = cursor.peek_kind() {
@@ -1061,6 +1073,18 @@ impl Parser {
                 "oidc_jwks" => {
                     let jwks = self.parse_oidc_jwks(cursor, tok)?;
                     directives.push(Directive::OidcJwks(jwks));
+                }
+                "rate_limit" => {
+                    let rl = self.parse_rate_limit(cursor, tok)?;
+                    directives.push(Directive::RateLimit(rl));
+                }
+                "error_envelope" => {
+                    let ee = self.parse_error_envelope(cursor, tok)?;
+                    directives.push(Directive::ErrorEnvelope(ee));
+                }
+                "otel_trace" => {
+                    let ot = self.parse_otel_trace(cursor, tok)?;
+                    directives.push(Directive::OtelTrace(ot));
                 }
                 other => {
                     return Err(FluxgateError::ConfigSyntax {
@@ -1418,6 +1442,303 @@ impl Parser {
             file: open_tok.file,
             line: open_tok.line,
             msg: "Unclosed oidc_jwks block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_rate_limit(
+        &self,
+        cursor: &mut TokenCursor,
+        open_tok: Token,
+    ) -> Result<RateLimitConfig> {
+        cursor.expect(TokenKind::OpenBrace, "open brace '{' for rate_limit")?;
+        let mut cfg = RateLimitConfig::default();
+        let mut burst_explicit: Option<u64> = None;
+
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                cfg.burst = burst_explicit.unwrap_or_else(|| {
+                    if cfg.rps.is_finite() && cfg.rps > 0.0 {
+                        cfg.rps.ceil().max(1.0) as u64
+                    } else {
+                        0
+                    }
+                });
+                return Ok(cfg);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let sub_tok = cursor.next().unwrap();
+            match sub_tok.kind_word().as_str() {
+                "key" => {
+                    let k_tok =
+                        cursor.expect_word("rate_limit key (ip|tenant|ip_route|tenant_route)")?;
+                    cfg.key = match k_tok.kind_word().as_str() {
+                        "ip" => RateLimitKey::Ip,
+                        "tenant" => RateLimitKey::Tenant,
+                        "ip_route" => RateLimitKey::IpRoute,
+                        "tenant_route" => RateLimitKey::TenantRoute,
+                        other => {
+                            return Err(FluxgateError::ConfigSyntax {
+                                file: k_tok.file,
+                                line: k_tok.line,
+                                msg: format!(
+                                    "Invalid rate_limit key '{}', expected ip|tenant|ip_route|tenant_route",
+                                    other
+                                ),
+                            });
+                        }
+                    };
+                }
+                "rps" => {
+                    let val_tok = cursor.expect_word("rate_limit rps (> 0)")?;
+                    let raw = val_tok.kind_word();
+                    cfg.rps = raw
+                        .parse::<f64>()
+                        .map_err(|_| FluxgateError::ConfigSyntax {
+                            file: val_tok.file,
+                            line: val_tok.line,
+                            msg: format!("Invalid rate_limit rps '{}'", raw),
+                        })?;
+                }
+                "burst" => {
+                    let val_tok = cursor.expect_word("rate_limit burst (positive integer)")?;
+                    let raw = val_tok.kind_word();
+                    let val = raw
+                        .parse::<u64>()
+                        .map_err(|_| FluxgateError::ConfigSyntax {
+                            file: val_tok.file,
+                            line: val_tok.line,
+                            msg: format!("Invalid rate_limit burst '{}'", raw),
+                        })?;
+                    burst_explicit = Some(val);
+                }
+                "prefix" => {
+                    let mut count = 0usize;
+                    while let Some(pk) = cursor.peek_kind() {
+                        if *pk == TokenKind::Newline || *pk == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(p) = pk {
+                            cfg.prefixes.push(p.clone());
+                            cursor.next();
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if count == 0 {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: sub_tok.file,
+                            line: sub_tok.line,
+                            msg: "rate_limit prefix requires at least one path prefix".to_string(),
+                        });
+                    }
+                }
+                "max_entries" => {
+                    let val_tok =
+                        cursor.expect_word("rate_limit max_entries (positive integer)")?;
+                    let raw = val_tok.kind_word();
+                    cfg.max_entries =
+                        raw.parse::<usize>()
+                            .map_err(|_| FluxgateError::ConfigSyntax {
+                                file: val_tok.file,
+                                line: val_tok.line,
+                                msg: format!("Invalid rate_limit max_entries '{}'", raw),
+                            })?;
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: sub_tok.file,
+                        line: sub_tok.line,
+                        msg: format!("Unrecognized rate_limit sub-directive '{}'", other),
+                    });
+                }
+            }
+        }
+
+        Err(FluxgateError::ConfigSyntax {
+            file: open_tok.file,
+            line: open_tok.line,
+            msg: "Unclosed rate_limit block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_error_envelope(
+        &self,
+        cursor: &mut TokenCursor,
+        open_tok: Token,
+    ) -> Result<ErrorEnvelopeConfig> {
+        let mut cfg = ErrorEnvelopeConfig::default();
+
+        if let Some(TokenKind::Word(mode)) = cursor.peek_kind().cloned() {
+            let mode_tok = cursor.next().unwrap();
+            match mode.to_ascii_lowercase().as_str() {
+                "on" | "true" | "1" => {
+                    cfg.enabled = true;
+                    return Ok(cfg);
+                }
+                "off" | "false" | "0" => {
+                    cfg.enabled = false;
+                    return Ok(cfg);
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: mode_tok.file,
+                        line: mode_tok.line,
+                        msg: format!(
+                            "Invalid error_envelope argument '{}', expected on|off or '{{ ... }}'",
+                            other
+                        ),
+                    });
+                }
+            }
+        }
+
+        cursor.expect(TokenKind::OpenBrace, "open brace '{' for error_envelope")?;
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                return Ok(cfg);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let sub_tok = cursor.next().unwrap();
+            match sub_tok.kind_word().as_str() {
+                "enabled" => {
+                    let b_tok = cursor.expect_word("error_envelope enabled (true|false|on|off)")?;
+                    cfg.enabled = parse_bool_word(&b_tok)?;
+                }
+                "format" => {
+                    cfg.format = cursor.expect_word("error_envelope format")?.kind_word();
+                }
+                "statuses" => {
+                    cfg.statuses.clear();
+                    let mut count = 0usize;
+                    while let Some(sk) = cursor.peek_kind() {
+                        if *sk == TokenKind::Newline || *sk == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(code_str) = sk {
+                            let code = code_str.parse::<u16>().map_err(|_| {
+                                let bad = cursor.current().unwrap();
+                                FluxgateError::ConfigSyntax {
+                                    file: bad.file.clone(),
+                                    line: bad.line,
+                                    msg: format!(
+                                        "Invalid HTTP status code '{}' in error_envelope statuses",
+                                        code_str
+                                    ),
+                                }
+                            })?;
+                            cfg.statuses.push(code);
+                            cursor.next();
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if count == 0 {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: sub_tok.file,
+                            line: sub_tok.line,
+                            msg: "error_envelope statuses requires at least one HTTP status code"
+                                .to_string(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: sub_tok.file,
+                        line: sub_tok.line,
+                        msg: format!("Unrecognized error_envelope sub-directive '{}'", other),
+                    });
+                }
+            }
+        }
+
+        Err(FluxgateError::ConfigSyntax {
+            file: open_tok.file,
+            line: open_tok.line,
+            msg: "Unclosed error_envelope block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_otel_trace(
+        &self,
+        cursor: &mut TokenCursor,
+        open_tok: Token,
+    ) -> Result<OtelTraceConfig> {
+        cursor.expect(TokenKind::OpenBrace, "open brace '{' for otel_trace")?;
+        let mut cfg = OtelTraceConfig::default();
+
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                return Ok(cfg);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let sub_tok = cursor.next().unwrap();
+            match sub_tok.kind_word().as_str() {
+                "enabled" => {
+                    let b_tok = cursor.expect_word("otel_trace enabled (true|false|on|off)")?;
+                    cfg.enabled = parse_bool_word(&b_tok)?;
+                }
+                "sample_ratio" => {
+                    let r_tok = cursor.expect_word("otel_trace sample_ratio (0.0..=1.0)")?;
+                    let raw = r_tok.kind_word();
+                    cfg.sample_ratio =
+                        raw.parse::<f64>()
+                            .map_err(|_| FluxgateError::ConfigSyntax {
+                                file: r_tok.file,
+                                line: r_tok.line,
+                                msg: format!("Invalid otel_trace sample_ratio '{}'", raw),
+                            })?;
+                }
+                "exclude_prefix" => {
+                    let mut count = 0usize;
+                    while let Some(pk) = cursor.peek_kind() {
+                        if *pk == TokenKind::Newline || *pk == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(p) = pk {
+                            cfg.exclude_prefixes.push(p.clone());
+                            cursor.next();
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if count == 0 {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: sub_tok.file,
+                            line: sub_tok.line,
+                            msg: "otel_trace exclude_prefix requires at least one path prefix"
+                                .to_string(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: sub_tok.file,
+                        line: sub_tok.line,
+                        msg: format!("Unrecognized otel_trace sub-directive '{}'", other),
+                    });
+                }
+            }
+        }
+
+        Err(FluxgateError::ConfigSyntax {
+            file: open_tok.file,
+            line: open_tok.line,
+            msg: "Unclosed otel_trace block, expected '}'".to_string(),
         })
     }
 
@@ -2169,6 +2490,22 @@ fn parse_duration_millis(tok: &Token) -> Result<u64> {
         line: tok.line,
         msg: format!("Invalid duration '{}' (expected e.g. 800ms, 2s, 1m)", raw),
     })
+}
+
+fn parse_bool_word(tok: &Token) -> Result<bool> {
+    let raw = tok.kind_word();
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "on" | "1" | "yes" => Ok(true),
+        "false" | "off" | "0" | "no" => Ok(false),
+        _ => Err(FluxgateError::ConfigSyntax {
+            file: tok.file.clone(),
+            line: tok.line,
+            msg: format!(
+                "Invalid boolean value '{}', expected true|false|on|off",
+                raw
+            ),
+        }),
+    }
 }
 
 fn parse_duration_secs(tok: &Token) -> Result<u64> {

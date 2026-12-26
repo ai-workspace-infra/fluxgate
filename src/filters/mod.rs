@@ -1,13 +1,19 @@
+pub mod error_envelope;
 pub mod oidc_jwks;
+pub mod rate_limit;
 pub mod surface_guard;
 
+pub use error_envelope::{
+    build_error_envelope_json, is_json_content_type, is_supported_format, status_error_spec,
+    CompiledErrorEnvelope, DEFAULT_ERROR_ENVELOPE_FORMAT, DEFAULT_ERROR_ENVELOPE_STATUSES,
+};
 pub use oidc_jwks::{
     AuthOutcome, CompiledOidcJwks, JwksCache, JwksRefreshOutcome, JwksSnapshot, VerifiedClaims,
 };
+pub use rate_limit::{CompiledRateLimiter, RateLimitDecision, DEFAULT_RATE_LIMIT_MAX_ENTRIES};
 pub use surface_guard::{CompiledSurfaceGuard, SurfaceGuardDecision, CORE_V1_DENY_PREFIXES};
 
 use http::HeaderMap;
-use serde_json::json;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -87,26 +93,6 @@ pub fn resolve_request_id(headers: &HeaderMap) -> String {
         .unwrap_or(0);
     let seq = REQUEST_ID_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("fg-{nanos:016x}-{seq:06x}")
-}
-
-/// Build a Core API v1 Unified Error Envelope JSON string.
-pub fn build_error_envelope_json(
-    code: &str,
-    message: &str,
-    retryable: bool,
-    request_id: &str,
-    details: serde_json::Value,
-) -> String {
-    json!({
-        "error": {
-            "code": code,
-            "message": message,
-            "retryable": retryable,
-            "request_id": request_id,
-            "details": details,
-        }
-    })
-    .to_string()
 }
 
 #[cfg(test)]

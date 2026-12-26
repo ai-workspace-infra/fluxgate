@@ -1,7 +1,11 @@
 use crate::config::ast::*;
-use crate::filters::{CompiledOidcJwks, CompiledSurfaceGuard};
+use crate::filters::{
+    normalize_prefix, CompiledErrorEnvelope, CompiledOidcJwks, CompiledRateLimiter,
+    CompiledSurfaceGuard,
+};
 use crate::hybrid::CompiledHybridPool;
 use crate::proxy::rewrite::{rebuild_uri, remove_query_param, strip_path_prefix};
+use crate::telemetry::CompiledOtelTrace;
 use http::Uri;
 use std::collections::HashMap;
 use std::path::Path;
@@ -77,6 +81,9 @@ pub struct CompiledSite {
     pub pre_rewrites: Vec<CompiledRewrite>,
     pub surface_guard: Option<CompiledSurfaceGuard>,
     pub oidc_jwks: Option<Arc<CompiledOidcJwks>>,
+    pub rate_limit: Option<Arc<CompiledRateLimiter>>,
+    pub error_envelope: Option<CompiledErrorEnvelope>,
+    pub otel_trace: Option<CompiledOtelTrace>,
     pub routes: Vec<CompiledRouteBlock>,
     pub fallback: Option<RespondConfig>,
 }
@@ -90,11 +97,25 @@ pub struct CompiledRewrite {
 #[derive(Debug, Clone)]
 pub struct CompiledRouteBlock {
     pub kind: RouteBlockKind,
+    pub route_key: String,
     pub query_removals: Vec<String>,
     pub inner_rewrites: Vec<String>,
     pub surface_guard: Option<CompiledSurfaceGuard>,
     pub oidc_jwks: Option<Arc<CompiledOidcJwks>>,
+    pub rate_limit: Option<Arc<CompiledRateLimiter>>,
+    pub error_envelope: Option<CompiledErrorEnvelope>,
+    pub otel_trace: Option<CompiledOtelTrace>,
     pub action: RouteAction,
+}
+
+#[derive(Debug, Clone)]
+pub struct MatchedRoutePolicy {
+    pub route_key: String,
+    pub effective_path: String,
+    pub oidc_jwks: Option<Arc<CompiledOidcJwks>>,
+    pub rate_limit: Option<Arc<CompiledRateLimiter>>,
+    pub error_envelope: Option<CompiledErrorEnvelope>,
+    pub otel_trace: Option<CompiledOtelTrace>,
 }
 
 #[derive(Debug, Clone)]
@@ -193,6 +214,9 @@ impl CompiledSite {
         let mut pre_rewrites = Vec::new();
         let mut surface_guard_cfg: Option<SurfaceGuardConfig> = None;
         let mut oidc_jwks: Option<Arc<CompiledOidcJwks>> = None;
+        let mut rate_limit: Option<Arc<CompiledRateLimiter>> = None;
+        let mut error_envelope: Option<CompiledErrorEnvelope> = None;
+        let mut otel_trace: Option<CompiledOtelTrace> = None;
         let mut routes = Vec::new();
         let mut fallback = None;
 
@@ -208,6 +232,15 @@ impl CompiledSite {
                 Directive::OidcJwks(jwks) => {
                     oidc_jwks = Some(Arc::new(CompiledOidcJwks::compile(jwks)));
                 }
+                Directive::RateLimit(rl) => {
+                    rate_limit = Some(Arc::new(CompiledRateLimiter::compile(rl)));
+                }
+                Directive::ErrorEnvelope(ee) => {
+                    error_envelope = Some(CompiledErrorEnvelope::compile(ee));
+                }
+                Directive::OtelTrace(ot) => {
+                    otel_trace = Some(CompiledOtelTrace::compile(ot));
+                }
                 Directive::Rewrite { matcher, target } => {
                     let compiled_matcher = matcher
                         .as_ref()
@@ -218,10 +251,12 @@ impl CompiledSite {
                     });
                 }
                 Directive::HandlePath { prefix, directives } => {
+                    let route_idx = routes.len();
                     if let Some(block) = compile_block(
                         RouteBlockKind::HandlePath {
                             prefix: prefix.clone(),
                         },
+                        route_idx,
                         directives,
                     ) {
                         routes.push(block);
@@ -234,10 +269,12 @@ impl CompiledSite {
                     let compiled_matcher = matcher
                         .as_ref()
                         .and_then(|name| matchers.get(name).cloned());
+                    let route_idx = routes.len();
                     if let Some(block) = compile_block(
                         RouteBlockKind::Handle {
                             matcher: compiled_matcher,
                         },
+                        route_idx,
                         directives,
                     ) {
                         routes.push(block);
@@ -246,20 +283,28 @@ impl CompiledSite {
                 Directive::ReverseProxy(rp) => {
                     routes.push(CompiledRouteBlock {
                         kind: RouteBlockKind::Handle { matcher: None },
+                        route_key: "/".to_string(),
                         query_removals: Vec::new(),
                         inner_rewrites: Vec::new(),
                         surface_guard: None,
                         oidc_jwks: None,
+                        rate_limit: None,
+                        error_envelope: None,
+                        otel_trace: None,
                         action: RouteAction::ReverseProxy(rp.clone()),
                     });
                 }
                 Directive::HybridProxy(hp) => {
                     routes.push(CompiledRouteBlock {
                         kind: RouteBlockKind::Handle { matcher: None },
+                        route_key: "/".to_string(),
                         query_removals: Vec::new(),
                         inner_rewrites: Vec::new(),
                         surface_guard: None,
                         oidc_jwks: None,
+                        rate_limit: None,
+                        error_envelope: None,
+                        otel_trace: None,
                         action: RouteAction::HybridProxy(Arc::new(CompiledHybridPool::compile(hp))),
                     });
                 }
@@ -279,6 +324,9 @@ impl CompiledSite {
                 .as_ref()
                 .map(CompiledSurfaceGuard::compile),
             oidc_jwks,
+            rate_limit,
+            error_envelope,
+            otel_trace,
             routes,
             fallback,
         }
@@ -416,12 +464,13 @@ impl CompiledSite {
         RouteResolution::NotFound
     }
 
-    /// Return the route-level `oidc_jwks` filter (and effective route path) for the matched route, if any.
-    pub fn matched_route_oidc_jwks(
+    /// Return the route-level policy bundle (route key, effective path, and optional filters)
+    /// for the matched route, if any.
+    pub fn matched_route_policy(
         &self,
         original_uri: &Uri,
         headers: Option<&http::HeaderMap>,
-    ) -> Option<(Arc<CompiledOidcJwks>, String)> {
+    ) -> Option<MatchedRoutePolicy> {
         let mut current_path = original_uri.path().to_string();
         for rw in &self.pre_rewrites {
             let matched = match &rw.matcher {
@@ -449,21 +498,67 @@ impl CompiledSite {
             if let RouteBlockKind::HandlePath { prefix } = &route.kind {
                 current_path = strip_path_prefix(&current_path, prefix);
             }
-            return route
-                .oidc_jwks
-                .as_ref()
-                .map(|filter| (filter.clone(), current_path));
+            return Some(MatchedRoutePolicy {
+                route_key: route.route_key.clone(),
+                effective_path: current_path,
+                oidc_jwks: route.oidc_jwks.clone(),
+                rate_limit: route.rate_limit.clone(),
+                error_envelope: route.error_envelope.clone(),
+                otel_trace: route.otel_trace.clone(),
+            });
         }
 
         None
     }
+
+    /// Return the route-level `oidc_jwks` filter (and effective route path) for the matched route, if any.
+    pub fn matched_route_oidc_jwks(
+        &self,
+        original_uri: &Uri,
+        headers: Option<&http::HeaderMap>,
+    ) -> Option<(Arc<CompiledOidcJwks>, String)> {
+        let policy = self.matched_route_policy(original_uri, headers)?;
+        policy.oidc_jwks.map(|f| (f, policy.effective_path))
+    }
 }
 
-fn compile_block(kind: RouteBlockKind, directives: &[Directive]) -> Option<CompiledRouteBlock> {
+fn route_key_for_kind(kind: &RouteBlockKind, route_idx: usize) -> String {
+    match kind {
+        RouteBlockKind::HandlePath { prefix } => {
+            let stripped = prefix.trim_end_matches('*');
+            let norm = normalize_prefix(stripped);
+            if norm.is_empty() {
+                "/".to_string()
+            } else {
+                norm
+            }
+        }
+        RouteBlockKind::Handle { matcher: Some(m) } => {
+            if let Some(first_path) = m.paths.first() {
+                let stripped = first_path.trim_end_matches('*');
+                let norm = normalize_prefix(stripped);
+                if !norm.is_empty() {
+                    return norm;
+                }
+            }
+            format!("route:{route_idx}")
+        }
+        RouteBlockKind::Handle { matcher: None } => "/".to_string(),
+    }
+}
+
+fn compile_block(
+    kind: RouteBlockKind,
+    route_idx: usize,
+    directives: &[Directive],
+) -> Option<CompiledRouteBlock> {
     let mut query_removals = Vec::new();
     let mut inner_rewrites = Vec::new();
     let mut surface_guard_cfg: Option<SurfaceGuardConfig> = None;
     let mut oidc_jwks: Option<Arc<CompiledOidcJwks>> = None;
+    let mut rate_limit: Option<Arc<CompiledRateLimiter>> = None;
+    let mut error_envelope: Option<CompiledErrorEnvelope> = None;
+    let mut otel_trace: Option<CompiledOtelTrace> = None;
     let mut action = None;
 
     for d in directives {
@@ -480,6 +575,15 @@ fn compile_block(kind: RouteBlockKind, directives: &[Directive]) -> Option<Compi
             Directive::OidcJwks(jwks) => {
                 oidc_jwks = Some(Arc::new(CompiledOidcJwks::compile(jwks)));
             }
+            Directive::RateLimit(rl) => {
+                rate_limit = Some(Arc::new(CompiledRateLimiter::compile(rl)));
+            }
+            Directive::ErrorEnvelope(ee) => {
+                error_envelope = Some(CompiledErrorEnvelope::compile(ee));
+            }
+            Directive::OtelTrace(ot) => {
+                otel_trace = Some(CompiledOtelTrace::compile(ot));
+            }
             Directive::ReverseProxy(rp) => action = Some(RouteAction::ReverseProxy(rp.clone())),
             Directive::HybridProxy(hp) => {
                 action = Some(RouteAction::HybridProxy(Arc::new(
@@ -491,14 +595,19 @@ fn compile_block(kind: RouteBlockKind, directives: &[Directive]) -> Option<Compi
         }
     }
 
+    let route_key = route_key_for_kind(&kind, route_idx);
     action.map(|act| CompiledRouteBlock {
         kind,
+        route_key,
         query_removals,
         inner_rewrites,
         surface_guard: surface_guard_cfg
             .as_ref()
             .map(CompiledSurfaceGuard::compile),
         oidc_jwks,
+        rate_limit,
+        error_envelope,
+        otel_trace,
         action: act,
     })
 }

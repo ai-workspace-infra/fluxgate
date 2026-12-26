@@ -418,6 +418,84 @@ fn validate_directive(
         Directive::OidcJwks(jwks) => {
             validate_oidc_jwks(jwks, strict_gitops)?;
         }
+        Directive::RateLimit(rl) => {
+            validate_rate_limit(rl)?;
+        }
+        Directive::ErrorEnvelope(ee) => {
+            validate_error_envelope(ee)?;
+        }
+        Directive::OtelTrace(ot) => {
+            validate_otel_trace(ot)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_rate_limit(rl: &RateLimitConfig) -> Result<()> {
+    if !rl.rps.is_finite() || rl.rps <= 0.0 {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "rate_limit rps must be finite and > 0, got {}",
+            rl.rps
+        )));
+    }
+    if rl.burst < 1 {
+        return Err(FluxgateError::ConfigValidation(
+            "rate_limit burst must be at least 1".to_string(),
+        ));
+    }
+    if rl.max_entries < 1 {
+        return Err(FluxgateError::ConfigValidation(
+            "rate_limit max_entries must be at least 1".to_string(),
+        ));
+    }
+    for prefix in &rl.prefixes {
+        if !prefix.starts_with('/') || prefix.chars().any(char::is_whitespace) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "rate_limit prefix must start with '/' and contain no whitespace, got '{}'",
+                prefix
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_error_envelope(ee: &ErrorEnvelopeConfig) -> Result<()> {
+    if !crate::filters::error_envelope::is_supported_format(&ee.format) {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "Unsupported error_envelope format '{}' (supported: core_v1)",
+            ee.format
+        )));
+    }
+    if ee.enabled && ee.statuses.is_empty() {
+        return Err(FluxgateError::ConfigValidation(
+            "error_envelope requires at least one HTTP status code when enabled".to_string(),
+        ));
+    }
+    for &code in &ee.statuses {
+        if !(400..=599).contains(&code) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "error_envelope status {} must be an HTTP error status in 400..=599",
+                code
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_otel_trace(ot: &OtelTraceConfig) -> Result<()> {
+    if !ot.sample_ratio.is_finite() || !(0.0..=1.0).contains(&ot.sample_ratio) {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "otel_trace sample_ratio must be within 0.0..=1.0, got {}",
+            ot.sample_ratio
+        )));
+    }
+    for prefix in &ot.exclude_prefixes {
+        if !prefix.starts_with('/') || prefix.chars().any(char::is_whitespace) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "otel_trace exclude_prefix must start with '/' and contain no whitespace, got '{}'",
+                prefix
+            )));
+        }
     }
     Ok(())
 }
