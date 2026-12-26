@@ -37,6 +37,8 @@ pub struct MetricsRegistry {
     surface_guard_denied: Mutex<HashMap<(String, String), u64>>,
     oidc_jwks_requests: Mutex<HashMap<(String, String, String), u64>>,
     oidc_jwks_refresh: Mutex<HashMap<(String, String), u64>>,
+    rate_limit_requests: Mutex<HashMap<(String, String, String), u64>>,
+    error_envelope_rewritten: Mutex<HashMap<(String, u16), u64>>,
     vault_sync: Mutex<HashMap<String, VaultMetricState>>,
     config_reload_success: AtomicI64,
     config_last_reload_unix: AtomicI64,
@@ -84,6 +86,8 @@ impl MetricsRegistry {
             surface_guard_denied: Mutex::new(HashMap::new()),
             oidc_jwks_requests: Mutex::new(HashMap::new()),
             oidc_jwks_refresh: Mutex::new(HashMap::new()),
+            rate_limit_requests: Mutex::new(HashMap::new()),
+            error_envelope_rewritten: Mutex::new(HashMap::new()),
             vault_sync: Mutex::new(HashMap::new()),
             config_reload_success: AtomicI64::new(1),
             config_last_reload_unix: AtomicI64::new(now_unix),
@@ -157,6 +161,23 @@ impl MetricsRegistry {
         if let Ok(mut map) = self.oidc_jwks_refresh.lock() {
             *map.entry((issuer.to_string(), result.to_string()))
                 .or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_rate_limit(&self, host: &str, key_kind: &str, result: &str) {
+        let h = if host.is_empty() { "unknown" } else { host };
+        let host_clean = h.split(':').next().unwrap_or(h).to_ascii_lowercase();
+        if let Ok(mut map) = self.rate_limit_requests.lock() {
+            *map.entry((host_clean, key_kind.to_string(), result.to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_error_envelope_rewritten(&self, host: &str, status: u16) {
+        let h = if host.is_empty() { "unknown" } else { host };
+        let host_clean = h.split(':').next().unwrap_or(h).to_ascii_lowercase();
+        if let Ok(mut map) = self.error_envelope_rewritten.lock() {
+            *map.entry((host_clean, status)).or_insert(0) += 1;
         }
     }
 
@@ -373,6 +394,44 @@ impl MetricsRegistry {
                     "fluxgate_oidc_jwks_refresh_total{{issuer=\"{}\",result=\"{}\"}} {}",
                     escape_label(issuer),
                     escape_label(result),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_rate_limit_requests_total Total rate_limit decisions."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_rate_limit_requests_total counter");
+        if let Ok(rl) = self.rate_limit_requests.lock() {
+            for ((host, key_kind, result), count) in rl.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_rate_limit_requests_total{{host=\"{}\",key=\"{}\",result=\"{}\"}} {}",
+                    escape_label(host),
+                    escape_label(key_kind),
+                    escape_label(result),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_error_envelope_rewritten_total Total error responses normalized to Core API v1 JSON envelope."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE fluxgate_error_envelope_rewritten_total counter"
+        );
+        if let Ok(ee) = self.error_envelope_rewritten.lock() {
+            for ((host, status), count) in ee.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_error_envelope_rewritten_total{{host=\"{}\",status=\"{}\"}} {}",
+                    escape_label(host),
+                    status,
                     count
                 );
             }
@@ -717,6 +776,9 @@ mod tests {
         reg.record_oidc_jwks_result("api.svc.plus:443", "allow", "ok");
         reg.record_oidc_jwks_result("api.svc.plus:443", "deny", "expired");
         reg.record_oidc_jwks_refresh("https://accounts.example.invalid", "updated");
+        reg.record_rate_limit("api.svc.plus:443", "ip", "allowed");
+        reg.record_rate_limit("api.svc.plus:443", "tenant", "denied");
+        reg.record_error_envelope_rewritten("api.svc.plus:443", 502);
         reg.dec_active();
 
         let text = reg.render_prometheus();
@@ -737,6 +799,15 @@ mod tests {
         ));
         assert!(text.contains(
             "fluxgate_oidc_jwks_refresh_total{issuer=\"https://accounts.example.invalid\",result=\"updated\"} 1"
+        ));
+        assert!(text.contains(
+            "fluxgate_rate_limit_requests_total{host=\"api.svc.plus\",key=\"ip\",result=\"allowed\"} 1"
+        ));
+        assert!(text.contains(
+            "fluxgate_rate_limit_requests_total{host=\"api.svc.plus\",key=\"tenant\",result=\"denied\"} 1"
+        ));
+        assert!(text.contains(
+            "fluxgate_error_envelope_rewritten_total{host=\"api.svc.plus\",status=\"502\"} 1"
         ));
     }
 }

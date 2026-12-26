@@ -2,7 +2,10 @@ use crate::config::{
     SecretRef, StickyKeySpec, TransportConfig, UpstreamTarget, DEFAULT_CONNECT_TIMEOUT_MS,
     DEFAULT_READ_TIMEOUT_SECS,
 };
-use crate::filters::{build_error_envelope_json, resolve_request_id, AuthOutcome};
+use crate::filters::{
+    build_error_envelope_json, resolve_request_id, AuthOutcome, CompiledErrorEnvelope,
+    RateLimitDecision,
+};
 use crate::hybrid::CompiledHybridUpstream;
 use crate::metrics::MetricsRegistry;
 use crate::proxy::route::{uds_path_string, CompiledRouter, RouteResolution};
@@ -14,6 +17,7 @@ use bytes::Bytes;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::prelude::*;
 use pingora::protocols::{TcpKeepalive, ALPN};
+use pingora::proxy::FailToProxy;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -94,6 +98,11 @@ pub struct FluxgateCtx {
     pub read_timeout: Duration,
     pub flush_immediately: bool,
     pub host: String,
+    pub request_id: String,
+    pub verified_tenant: Option<String>,
+    pub error_envelope: Option<CompiledErrorEnvelope>,
+    pub envelope_rewrite_status: Option<u16>,
+    pub envelope_retry_after: Option<String>,
     pub route_label: &'static str,
     pub hybrid_upstream_name: Option<String>,
     pub hybrid_used_fallback: bool,
@@ -118,6 +127,11 @@ impl Default for FluxgateCtx {
             read_timeout: Duration::from_secs(DEFAULT_READ_TIMEOUT_SECS),
             flush_immediately: false,
             host: String::new(),
+            request_id: String::new(),
+            verified_tenant: None,
+            error_envelope: None,
+            envelope_rewrite_status: None,
+            envelope_retry_after: None,
             route_label: "unknown",
             hybrid_upstream_name: None,
             hybrid_used_fallback: false,
@@ -200,18 +214,27 @@ impl FluxgateProxy {
         status: u16,
         request_id: &str,
         www_authenticate: Option<&str>,
+        retry_after: Option<&str>,
         body: &str,
     ) -> pingora::Result<bool> {
-        let mut resp = ResponseHeader::build(status, Some(4))?;
+        let is_head = session.req_header().method == http::Method::HEAD;
+        let mut resp = ResponseHeader::build(status, Some(5))?;
         let bytes = Bytes::copy_from_slice(body.as_bytes());
         resp.insert_header("Content-Type", "application/json")?;
         resp.insert_header("X-Request-Id", request_id)?;
         if let Some(challenge) = www_authenticate {
             resp.insert_header("WWW-Authenticate", challenge)?;
         }
+        if let Some(ra) = retry_after {
+            resp.insert_header("Retry-After", ra)?;
+        }
         resp.insert_header("Content-Length", bytes.len().to_string())?;
-        session.write_response_header(Box::new(resp), false).await?;
-        session.write_response_body(Some(bytes), true).await?;
+        session
+            .write_response_header(Box::new(resp), is_head)
+            .await?;
+        if !is_head {
+            session.write_response_body(Some(bytes), true).await?;
+        }
         Ok(true)
     }
 }
@@ -301,7 +324,6 @@ impl ProxyHttp for FluxgateProxy {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<bool> {
         ctx.start_time = Instant::now();
-        ctx.trace_span = telemetry::start_request_span(session);
         if let Some(m) = &self.metrics {
             m.inc_active();
             ctx.active_counted = true;
@@ -309,6 +331,37 @@ impl ProxyHttp for FluxgateProxy {
 
         let host = Self::extract_host(session);
         ctx.host = host.clone();
+        let original_uri = session.req_header().uri.clone();
+        let req_headers = session.req_header().headers.clone();
+        let req_id = resolve_request_id(&req_headers);
+        ctx.request_id = req_id.clone();
+
+        // Snapshot route decision & filter handles without holding ArcSwap guard across `.await`.
+        let (site_oidc, site_rl, site_ee, site_otel, route_policy, resolution) = {
+            let router = self.router.load();
+            match router.find_site(&host) {
+                Some(site) => (
+                    site.oidc_jwks.clone(),
+                    site.rate_limit.clone(),
+                    site.error_envelope.clone(),
+                    site.otel_trace.clone(),
+                    site.matched_route_policy(&original_uri, Some(&req_headers)),
+                    site.resolve_with_headers(&original_uri, Some(&req_headers)),
+                ),
+                None => (None, None, None, None, None, RouteResolution::NotFound),
+            }
+        };
+
+        let otel_policy = route_policy
+            .as_ref()
+            .and_then(|p| p.otel_trace.as_ref())
+            .or(site_otel.as_ref());
+        ctx.trace_span = telemetry::start_request_span_with_policy(session, &req_id, otel_policy);
+        ctx.error_envelope = route_policy
+            .as_ref()
+            .and_then(|p| p.error_envelope.clone())
+            .or(site_ee);
+
         let is_tls = session
             .digest()
             .is_some_and(|digest| digest.ssl_digest.is_some());
@@ -331,24 +384,7 @@ impl ProxyHttp for FluxgateProxy {
             return Ok(true);
         }
 
-        let original_uri = session.req_header().uri.clone();
-        let req_headers = session.req_header().headers.clone();
-        let req_id = resolve_request_id(&req_headers);
-
-        // Snapshot route decision & filter handles without holding ArcSwap guard across `.await`.
-        let (site_oidc, route_oidc, resolution) = {
-            let router = self.router.load();
-            match router.find_site(&host) {
-                Some(site) => (
-                    site.oidc_jwks.clone(),
-                    site.matched_route_oidc_jwks(&original_uri, Some(&req_headers)),
-                    site.resolve_with_headers(&original_uri, Some(&req_headers)),
-                ),
-                None => (None, None, RouteResolution::NotFound),
-            }
-        };
-
-        // Always enforce surface_guard denials (403) BEFORE oidc_jwks and upstream selection.
+        // Always enforce surface_guard denials (403) BEFORE oidc_jwks, rate_limit, and upstream selection.
         if let RouteResolution::Forbidden {
             path,
             matched_prefix,
@@ -365,10 +401,13 @@ impl ProxyHttp for FluxgateProxy {
                 &req_id,
                 serde_json::json!({ "path": path }),
             );
-            return Self::send_json_error_response(session, 403, &req_id, None, &body).await;
+            return Self::send_json_error_response(session, 403, &req_id, None, None, &body).await;
         }
 
-        // Enforce site-level and route-level oidc_jwks offline JWT verification BEFORE upstream selection.
+        // Enforce site-level and route-level oidc_jwks offline JWT verification BEFORE rate_limit and upstream selection.
+        let route_oidc = route_policy
+            .as_ref()
+            .and_then(|p| p.oidc_jwks.clone().map(|f| (f, p.effective_path.clone())));
         for (filter, path) in [
             site_oidc.map(|f| (f, original_uri.path().to_string())),
             route_oidc,
@@ -382,7 +421,10 @@ impl ProxyHttp for FluxgateProxy {
             }
             match outcome {
                 AuthOutcome::Bypass => {}
-                AuthOutcome::Allow(_) => {
+                AuthOutcome::Allow(claims) => {
+                    if ctx.verified_tenant.is_none() {
+                        ctx.verified_tenant = claims.tenant.or(claims.sub);
+                    }
                     if let Some(m) = &self.metrics {
                         m.record_oidc_jwks_result(&host, "allow", "ok");
                     }
@@ -404,9 +446,67 @@ impl ProxyHttp for FluxgateProxy {
                         401,
                         &req_id,
                         Some("Bearer"),
+                        None,
                         &body,
                     )
                     .await;
+                }
+            }
+        }
+
+        // Enforce site-level and route-level rate_limit BEFORE upstream selection.
+        // Uses verified JWT tenant from oidc_jwks when present; NEVER trusts client X-Tenant-Id.
+        let client_ip = session
+            .client_addr()
+            .and_then(|a| a.as_inet())
+            .map(|inet| inet.ip().to_string())
+            .unwrap_or_else(|| "unknown".to_string());
+        let route_key = route_policy
+            .as_ref()
+            .map(|p| p.route_key.as_str())
+            .unwrap_or("/");
+        let route_rl = route_policy
+            .as_ref()
+            .and_then(|p| p.rate_limit.clone().map(|f| (f, p.effective_path.clone())));
+        for (limiter, path) in [
+            site_rl.map(|f| (f, original_uri.path().to_string())),
+            route_rl,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(decision) =
+                limiter.check_request(&path, &client_ip, ctx.verified_tenant.as_deref(), route_key)
+            {
+                match decision {
+                    RateLimitDecision::Allow => {
+                        if let Some(m) = &self.metrics {
+                            m.record_rate_limit(&host, limiter.key_label(), "allowed");
+                        }
+                    }
+                    RateLimitDecision::Deny { retry_after_secs } => {
+                        ctx.route_label = "rate_limit";
+                        if let Some(m) = &self.metrics {
+                            m.record_rate_limit(&host, limiter.key_label(), "denied");
+                        }
+                        let ra_str = retry_after_secs.to_string();
+                        let body = build_error_envelope_json(
+                            "rate_limited",
+                            "rate limit exceeded",
+                            true,
+                            &req_id,
+                            serde_json::json!({ "retry_after_secs": retry_after_secs }),
+                        );
+                        return Self::send_json_error_response(
+                            session,
+                            429,
+                            &req_id,
+                            None,
+                            Some(&ra_str),
+                            &body,
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -415,10 +515,34 @@ impl ProxyHttp for FluxgateProxy {
             RouteResolution::Forbidden { .. } => unreachable!(),
             RouteResolution::Respond { status, body } => {
                 ctx.route_label = "static";
+                if let Some(env) = &ctx.error_envelope {
+                    if env.should_rewrite(status, &http::HeaderMap::new()) {
+                        if let Some(m) = &self.metrics {
+                            m.record_error_envelope_rewritten(&host, status);
+                        }
+                        let envelope = env.build_for_status(status, &req_id);
+                        return Self::send_json_error_response(
+                            session, status, &req_id, None, None, &envelope,
+                        )
+                        .await;
+                    }
+                }
                 Self::send_static_response(session, status, &body).await
             }
             RouteResolution::NotFound => {
                 ctx.route_label = "not_found";
+                if let Some(env) = &ctx.error_envelope {
+                    if env.should_rewrite(404, &http::HeaderMap::new()) {
+                        if let Some(m) = &self.metrics {
+                            m.record_error_envelope_rewritten(&host, 404);
+                        }
+                        let envelope = env.build_for_status(404, &req_id);
+                        return Self::send_json_error_response(
+                            session, 404, &req_id, None, None, &envelope,
+                        )
+                        .await;
+                    }
+                }
                 Self::send_static_response(session, 404, "Not Found").await
             }
             RouteResolution::Proxy {
@@ -649,6 +773,29 @@ impl ProxyHttp for FluxgateProxy {
                 )?;
             }
         }
+
+        // Normalize non-JSON upstream error responses matching error_envelope statuses.
+        // Returning HTTPStatus triggers fail_to_proxy with response_written()==None so framing
+        // (Content-Length, empty bodies, chunked responses, HEAD) is always strictly valid.
+        let status = upstream_response.status.as_u16();
+        if session.response_written().is_none()
+            && ctx
+                .error_envelope
+                .as_ref()
+                .is_some_and(|env| env.should_rewrite(status, &upstream_response.headers))
+        {
+            ctx.envelope_rewrite_status = Some(status);
+            ctx.envelope_retry_after = upstream_response
+                .headers
+                .get(http::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            return Err(Error::explain(
+                ErrorType::HTTPStatus(status),
+                "Normalized non-JSON upstream error to Core API v1 envelope",
+            ));
+        }
+
         Ok(())
     }
 
@@ -693,6 +840,11 @@ impl ProxyHttp for FluxgateProxy {
             session.response_written().is_some(),
         );
 
+        if ctx.envelope_rewrite_status.is_some() {
+            e.set_retry(false);
+            return e;
+        }
+
         if let Some(reason) = ctx.pending_fallback_reason.take() {
             if response_not_started
                 && request_replayable
@@ -729,7 +881,69 @@ impl ProxyHttp for FluxgateProxy {
         e
     }
 
-    fn suppress_error_log(&self, _session: &Session, _ctx: &Self::CTX, error: &Error) -> bool {
+    async fn fail_to_proxy(
+        &self,
+        session: &mut Session,
+        e: &Error,
+        ctx: &mut Self::CTX,
+    ) -> FailToProxy {
+        let code = match e.etype() {
+            ErrorType::HTTPStatus(code) => *code,
+            _ => match e.esource() {
+                ErrorSource::Upstream => match e.etype() {
+                    ErrorType::ConnectTimedout
+                    | ErrorType::ReadTimedout
+                    | ErrorType::WriteTimedout => 504,
+                    _ => 502,
+                },
+                ErrorSource::Downstream => match e.etype() {
+                    ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
+                    _ => 400,
+                },
+                ErrorSource::Internal | ErrorSource::Unset => 500,
+            },
+        };
+
+        if code > 0 && session.response_written().is_none() {
+            if let Some(env) = &ctx.error_envelope {
+                if env.should_rewrite(code, &http::HeaderMap::new()) {
+                    if let Some(m) = &self.metrics {
+                        m.record_error_envelope_rewritten(&ctx.host, code);
+                    }
+                    let req_id = if ctx.request_id.is_empty() {
+                        resolve_request_id(&session.req_header().headers)
+                    } else {
+                        ctx.request_id.clone()
+                    };
+                    let body = env.build_for_status(code, &req_id);
+                    let ra = ctx.envelope_retry_after.as_deref();
+                    if let Err(err) =
+                        Self::send_json_error_response(session, code, &req_id, None, ra, &body)
+                            .await
+                    {
+                        tracing::error!("failed to send error_envelope response: {err}");
+                    }
+                    return FailToProxy {
+                        error_code: code,
+                        can_reuse_downstream: false,
+                    };
+                }
+            }
+            if let Err(err) = session.respond_error(code).await {
+                tracing::error!("failed to send error response to downstream: {err}");
+            }
+        }
+
+        FailToProxy {
+            error_code: code,
+            can_reuse_downstream: false,
+        }
+    }
+
+    fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, error: &Error) -> bool {
+        if ctx.envelope_rewrite_status.is_some() {
+            return true;
+        }
         let err_text = error.to_string();
         error.esource() == &ErrorSource::Downstream
             || err_text.contains("Client closed H2")
@@ -755,7 +969,7 @@ impl ProxyHttp for FluxgateProxy {
                 0
             });
         let err_msg = e
-            .filter(|_| !is_downstream_cancel)
+            .filter(|_| !is_downstream_cancel && ctx.envelope_rewrite_status.is_none())
             .map(|err| err.to_string());
         telemetry::finish_request_span(
             std::mem::take(&mut ctx.trace_span),

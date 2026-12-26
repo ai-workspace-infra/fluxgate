@@ -138,6 +138,7 @@ impl JwksRefreshOutcome {
 pub struct VerifiedClaims {
     pub iss: String,
     pub sub: Option<String>,
+    pub tenant: Option<String>,
     pub aud: Vec<String>,
     pub exp: i64,
     pub nbf: Option<i64>,
@@ -867,7 +868,11 @@ fn verify_parsed_jwt(
         .payload
         .get("sub")
         .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_string);
+
+    let tenant = extract_verified_tenant(&parsed.payload).or_else(|| sub.clone());
 
     tracing::debug!(
         alg = parsed.header.alg.as_str(),
@@ -878,6 +883,7 @@ fn verify_parsed_jwt(
     AuthOutcome::Allow(VerifiedClaims {
         iss,
         sub,
+        tenant,
         aud,
         exp,
         nbf,
@@ -918,6 +924,20 @@ fn verify_signature(alg: JwtAlg, jwk: &CachedJwk, signing_input: &[u8], signatur
         }
         _ => false,
     }
+}
+
+fn extract_verified_tenant(payload: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
+    for claim in ["tenant_id", "tid", "tenant", "org_id"] {
+        if let Some(val) = payload
+            .get(claim)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val.to_string());
+        }
+    }
+    None
 }
 
 fn extract_audiences(val: Option<&serde_json::Value>) -> Vec<String> {

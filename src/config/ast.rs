@@ -191,6 +191,84 @@ pub enum Directive {
     Respond(RespondConfig),
     SurfaceGuard(SurfaceGuardConfig),
     OidcJwks(OidcJwksConfig),
+    RateLimit(RateLimitConfig),
+    ErrorEnvelope(ErrorEnvelopeConfig),
+    OtelTrace(OtelTraceConfig),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RateLimitKey {
+    #[default]
+    Ip,
+    Tenant,
+    IpRoute,
+    TenantRoute,
+}
+
+impl RateLimitKey {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ip => "ip",
+            Self::Tenant => "tenant",
+            Self::IpRoute => "ip_route",
+            Self::TenantRoute => "tenant_route",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateLimitConfig {
+    pub key: RateLimitKey,
+    pub rps: f64,
+    pub burst: u64,
+    pub prefixes: Vec<String>,
+    pub max_entries: usize,
+}
+
+impl Default for RateLimitConfig {
+    fn default() -> Self {
+        Self {
+            key: RateLimitKey::Ip,
+            rps: 0.0,
+            burst: 0,
+            prefixes: Vec::new(),
+            max_entries: 10_000,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorEnvelopeConfig {
+    pub enabled: bool,
+    pub format: String,
+    pub statuses: Vec<u16>,
+}
+
+impl Default for ErrorEnvelopeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            format: "core_v1".to_string(),
+            statuses: vec![429, 502, 503, 504],
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OtelTraceConfig {
+    pub enabled: bool,
+    pub sample_ratio: f64,
+    pub exclude_prefixes: Vec<String>,
+}
+
+impl Default for OtelTraceConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            sample_ratio: 1.0,
+            exclude_prefixes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
