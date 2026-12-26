@@ -333,13 +333,73 @@ pub enum UpstreamTarget {
 pub enum HybridMode {
     #[default]
     WeightedFailover,
+    DynamicWeighted,
+    P2cEwma,
+}
+
+impl HybridMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WeightedFailover => "weighted_failover",
+            Self::DynamicWeighted => "dynamic_weighted",
+            Self::P2cEwma => "p2c_ewma",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StickyKeySpec {
     Header(String),
+    Cookie(String),
     ClientIp,
     Path,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HealthCheckMethod {
+    #[default]
+    Get,
+    Head,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HybridHealthCheckConfig {
+    pub enabled: bool,
+    pub path: Option<String>,
+    pub method: HealthCheckMethod,
+    pub interval_ms: u64,
+    pub timeout_ms: u64,
+    pub unhealthy_threshold: u32,
+    pub healthy_threshold: u32,
+    pub expected_status: Vec<u16>,
+    pub passive_fail_threshold: u32,
+    pub slow_start_ms: u64,
+}
+
+impl Default for HybridHealthCheckConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: None,
+            method: HealthCheckMethod::Get,
+            interval_ms: 10_000,
+            timeout_ms: 2_000,
+            unhealthy_threshold: 3,
+            healthy_threshold: 2,
+            expected_status: Vec::new(),
+            passive_fail_threshold: 0,
+            slow_start_ms: 0,
+        }
+    }
+}
+
+impl HybridHealthCheckConfig {
+    pub fn disabled() -> Self {
+        Self {
+            enabled: false,
+            ..Default::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -364,13 +424,19 @@ pub struct HybridUpstreamConfig {
     pub flush_interval: i32,
     pub transport: TransportConfig,
     pub rewrite_host: Option<String>,
+    pub health_check: Option<HybridHealthCheckConfig>,
 }
+
+pub const DEFAULT_HYBRID_LATENCY_TARGET_MS: u64 = 200;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct HybridProxyConfig {
+    pub pool_name: Option<String>,
     pub mode: HybridMode,
     pub sticky_key: Option<StickyKeySpec>,
     pub retry_safe_methods: Vec<String>,
+    pub latency_target_ms: u64,
+    pub health_check: Option<HybridHealthCheckConfig>,
     pub upstreams: Vec<HybridUpstreamConfig>,
 }
 

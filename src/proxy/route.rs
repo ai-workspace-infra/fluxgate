@@ -184,6 +184,19 @@ impl CompiledRouter {
         self.sites.iter().find_map(|s| s.tls.as_ref())
     }
 
+    /// Return all compiled `hybrid_proxy` pools across all sites.
+    pub fn hybrid_pools(&self) -> Vec<Arc<CompiledHybridPool>> {
+        let mut pools = Vec::new();
+        for site in &self.sites {
+            for route in &site.routes {
+                if let RouteAction::HybridProxy(pool) = &route.action {
+                    pools.push(pool.clone());
+                }
+            }
+        }
+        pools
+    }
+
     /// Resolve an incoming request (host + URI) into a concrete proxy or respond decision.
     pub fn resolve(&self, host: &str, original_uri: &Uri) -> RouteResolution {
         self.resolve_with_headers(host, original_uri, None)
@@ -219,6 +232,8 @@ impl CompiledSite {
         let mut otel_trace: Option<CompiledOtelTrace> = None;
         let mut routes = Vec::new();
         let mut fallback = None;
+
+        let site_label = site.hosts.first().map(String::as_str).unwrap_or("*");
 
         for directive in &site.directives {
             match directive {
@@ -257,6 +272,7 @@ impl CompiledSite {
                             prefix: prefix.clone(),
                         },
                         route_idx,
+                        site_label,
                         directives,
                     ) {
                         routes.push(block);
@@ -275,6 +291,7 @@ impl CompiledSite {
                             matcher: compiled_matcher,
                         },
                         route_idx,
+                        site_label,
                         directives,
                     ) {
                         routes.push(block);
@@ -295,6 +312,10 @@ impl CompiledSite {
                     });
                 }
                 Directive::HybridProxy(hp) => {
+                    let pool_id = hp
+                        .pool_name
+                        .clone()
+                        .unwrap_or_else(|| format!("{site_label}:/"));
                     routes.push(CompiledRouteBlock {
                         kind: RouteBlockKind::Handle { matcher: None },
                         route_key: "/".to_string(),
@@ -305,7 +326,9 @@ impl CompiledSite {
                         rate_limit: None,
                         error_envelope: None,
                         otel_trace: None,
-                        action: RouteAction::HybridProxy(Arc::new(CompiledHybridPool::compile(hp))),
+                        action: RouteAction::HybridProxy(Arc::new(
+                            CompiledHybridPool::compile_with_id(hp, pool_id),
+                        )),
                     });
                 }
                 Directive::Respond(resp) => {
@@ -550,8 +573,10 @@ fn route_key_for_kind(kind: &RouteBlockKind, route_idx: usize) -> String {
 fn compile_block(
     kind: RouteBlockKind,
     route_idx: usize,
+    site_label: &str,
     directives: &[Directive],
 ) -> Option<CompiledRouteBlock> {
+    let route_key = route_key_for_kind(&kind, route_idx);
     let mut query_removals = Vec::new();
     let mut inner_rewrites = Vec::new();
     let mut surface_guard_cfg: Option<SurfaceGuardConfig> = None;
@@ -586,8 +611,12 @@ fn compile_block(
             }
             Directive::ReverseProxy(rp) => action = Some(RouteAction::ReverseProxy(rp.clone())),
             Directive::HybridProxy(hp) => {
+                let pool_id = hp
+                    .pool_name
+                    .clone()
+                    .unwrap_or_else(|| format!("{site_label}:{route_key}"));
                 action = Some(RouteAction::HybridProxy(Arc::new(
-                    CompiledHybridPool::compile(hp),
+                    CompiledHybridPool::compile_with_id(hp, pool_id),
                 )));
             }
             Directive::Respond(resp) => action = Some(RouteAction::Respond(resp.clone())),
@@ -595,7 +624,6 @@ fn compile_block(
         }
     }
 
-    let route_key = route_key_for_kind(&kind, route_idx);
     action.map(|act| CompiledRouteBlock {
         kind,
         route_key,

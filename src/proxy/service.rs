@@ -53,6 +53,7 @@ async fn resolve_socket_addr(addr: &str) -> pingora::Result<SocketAddr> {
 
 #[derive(Debug, Clone)]
 pub struct FallbackCandidate {
+    pub upstream_ref: Arc<CompiledHybridUpstream>,
     pub name: String,
     pub upstream: UpstreamTarget,
     pub transport: TransportConfig,
@@ -66,7 +67,7 @@ pub struct FallbackCandidate {
 }
 
 impl FallbackCandidate {
-    fn from_hybrid(up: &CompiledHybridUpstream) -> Self {
+    fn from_hybrid(up: Arc<CompiledHybridUpstream>) -> Self {
         Self {
             name: up.name.clone(),
             upstream: up.target.clone(),
@@ -78,6 +79,7 @@ impl FallbackCandidate {
             flush_immediately: up.flush_immediately,
             fallback_on_status: up.fallback_on_status.clone(),
             fallback_on_headers: up.fallback_on_headers.clone(),
+            upstream_ref: up,
         }
     }
 }
@@ -104,6 +106,9 @@ pub struct FluxgateCtx {
     pub envelope_rewrite_status: Option<u16>,
     pub envelope_retry_after: Option<String>,
     pub route_label: &'static str,
+    pub hybrid_pool_id: Option<String>,
+    pub hybrid_active_upstream: Option<Arc<CompiledHybridUpstream>>,
+    pub hybrid_attempt_start: Option<Instant>,
     pub hybrid_upstream_name: Option<String>,
     pub hybrid_used_fallback: bool,
     pub hybrid_fallback_reason: Option<&'static str>,
@@ -111,9 +116,18 @@ pub struct FluxgateCtx {
     pub fallback_on_status: Vec<u16>,
     pub fallback_on_headers: Vec<(String, String)>,
     pub pending_fallback_reason: Option<&'static str>,
+    pub pending_fallback_status: Option<u16>,
     pub start_time: Instant,
     pub active_counted: bool,
     pub trace_span: telemetry::RequestSpan,
+}
+
+impl Drop for FluxgateCtx {
+    fn drop(&mut self) {
+        if let Some(up) = self.hybrid_active_upstream.take() {
+            up.dec_in_flight();
+        }
+    }
 }
 
 impl Default for FluxgateCtx {
@@ -133,6 +147,9 @@ impl Default for FluxgateCtx {
             envelope_rewrite_status: None,
             envelope_retry_after: None,
             route_label: "unknown",
+            hybrid_pool_id: None,
+            hybrid_active_upstream: None,
+            hybrid_attempt_start: None,
             hybrid_upstream_name: None,
             hybrid_used_fallback: false,
             hybrid_fallback_reason: None,
@@ -140,6 +157,7 @@ impl Default for FluxgateCtx {
             fallback_on_status: Vec::new(),
             fallback_on_headers: Vec::new(),
             pending_fallback_reason: None,
+            pending_fallback_status: None,
             start_time: Instant::now(),
             active_counted: false,
             trace_span: telemetry::RequestSpan::noop(),
@@ -187,6 +205,27 @@ impl FluxgateProxy {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty()),
+            StickyKeySpec::Cookie(name) => session
+                .req_header()
+                .headers
+                .get_all(http::header::COOKIE)
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .find_map(|hdr| {
+                    hdr.split(';').find_map(|pair| {
+                        let (k, v) = pair.trim().split_once('=')?;
+                        if k.trim() == name {
+                            let val = v.trim();
+                            if val.is_empty() {
+                                None
+                            } else {
+                                Some(val.to_string())
+                            }
+                        } else {
+                            None
+                        }
+                    })
+                }),
             StickyKeySpec::ClientIp => session
                 .client_addr()
                 .and_then(|a| a.as_inet())
@@ -285,7 +324,21 @@ fn activate_hybrid_fallback(
     let Some(fallback) = ctx.fallback_queue.pop_front() else {
         return false;
     };
+    let pending_status = ctx.pending_fallback_status.take();
+    if let Some(prev) = ctx.hybrid_active_upstream.take() {
+        prev.dec_in_flight();
+        // Passive failure guard: NEVER eject on 404 (CF Pages static miss), 3xx, 403, or header fallback.
+        let is_passive_failure = reason == "connect_error"
+            || reason == "upstream_error"
+            || (reason == "status" && pending_status.is_some_and(|s| s == 429 || s >= 500));
+        if is_passive_failure {
+            prev.record_passive_failure();
+        }
+    }
     let failed_upstream = ctx.hybrid_upstream_name.clone();
+    fallback.upstream_ref.inc_in_flight();
+    ctx.hybrid_active_upstream = Some(fallback.upstream_ref);
+    ctx.hybrid_attempt_start = Some(Instant::now());
     ctx.upstream = Some(fallback.upstream);
     ctx.transport = fallback.transport;
     ctx.rewrite_host = fallback.rewrite_host;
@@ -606,6 +659,15 @@ impl ProxyHttp for FluxgateProxy {
                         .collect();
                 }
 
+                if let Some(reason) = sel.health_fallback_reason {
+                    ctx.hybrid_used_fallback = true;
+                    ctx.hybrid_fallback_reason = Some(reason);
+                    if let (Some(m), Some(skipped)) =
+                        (&self.metrics, sel.skipped_unhealthy_upstream)
+                    {
+                        m.record_hybrid_fallback(&skipped.name, reason);
+                    }
+                }
                 if let Some(reason) = sel.budget_fallback_reason {
                     ctx.hybrid_used_fallback = true;
                     ctx.hybrid_fallback_reason = Some(reason);
@@ -614,6 +676,14 @@ impl ProxyHttp for FluxgateProxy {
                     }
                 }
 
+                chosen.inc_in_flight();
+                if let Some(m) = &self.metrics {
+                    m.record_hybrid_scheduling(&pool.pool_id, &chosen.name, pool.mode.as_str());
+                }
+
+                ctx.hybrid_pool_id = Some(pool.pool_id.clone());
+                ctx.hybrid_active_upstream = Some(chosen.clone());
+                ctx.hybrid_attempt_start = Some(Instant::now());
                 ctx.upstream = Some(chosen.target.clone());
                 ctx.transport = chosen.transport.clone();
                 ctx.rewrite_host = chosen.rewrite_host.clone();
@@ -760,6 +830,7 @@ impl ProxyHttp for FluxgateProxy {
                     &ctx.fallback_on_headers,
                 ) {
                     ctx.pending_fallback_reason = Some(reason);
+                    ctx.pending_fallback_status = Some(upstream_response.status.as_u16());
                     return Err(Error::explain(
                         ErrorType::HTTPStatus(upstream_response.status.as_u16()),
                         "Configured hybrid response fallback matched",
@@ -977,6 +1048,25 @@ impl ProxyHttp for FluxgateProxy {
             ctx.route_label,
             err_msg.as_deref(),
         );
+
+        if let Some(up) = ctx.hybrid_active_upstream.take() {
+            up.dec_in_flight();
+            let elapsed_us = ctx
+                .hybrid_attempt_start
+                .unwrap_or(ctx.start_time)
+                .elapsed()
+                .as_micros() as u64;
+            if !is_downstream_cancel {
+                if e.is_some_and(|err| err.esource() == &ErrorSource::Upstream)
+                    || status == 429
+                    || status >= 500
+                {
+                    up.record_passive_failure();
+                } else if (100..500).contains(&status) {
+                    up.record_request_success(elapsed_us);
+                }
+            }
+        }
 
         if let Some(m) = &self.metrics {
             if ctx.active_counted {

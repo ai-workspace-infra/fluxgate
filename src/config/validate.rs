@@ -692,6 +692,63 @@ fn validate_transport(transport: &TransportConfig) -> Result<()> {
     Ok(())
 }
 
+fn validate_hybrid_health_check(
+    hc: &HybridHealthCheckConfig,
+    ctx: &str,
+    strict_gitops: bool,
+) -> Result<()> {
+    if !hc.enabled {
+        return Ok(());
+    }
+    if hc.interval_ms < 1000 {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "{} health_check interval must be >= 1s, got {}ms",
+            ctx, hc.interval_ms
+        )));
+    }
+    if hc.timeout_ms < 100 || hc.timeout_ms > hc.interval_ms {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "{} health_check timeout must be between 100ms and interval ({}ms), got {}ms",
+            ctx, hc.interval_ms, hc.timeout_ms
+        )));
+    }
+    if hc.unhealthy_threshold < 1 {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "{} health_check unhealthy_threshold must be >= 1",
+            ctx
+        )));
+    }
+    if hc.healthy_threshold < 1 {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "{} health_check healthy_threshold must be >= 1",
+            ctx
+        )));
+    }
+    if let Some(path) = &hc.path {
+        if !path.starts_with('/') || path.chars().any(char::is_whitespace) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "{} health_check path must start with '/' and contain no whitespace, got '{}'",
+                ctx, path
+            )));
+        }
+        if strict_gitops && has_secret_markers(path) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "--strict-gitops rejected suspected secret marker in {} health_check path",
+                ctx
+            )));
+        }
+    }
+    for &code in &hc.expected_status {
+        if !(100..=599).contains(&code) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "{} health_check invalid HTTP status code {} in expected_status",
+                ctx, code
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate_hybrid_proxy(
     hp: &HybridProxyConfig,
     vault_aliases: &HashSet<&str>,
@@ -702,13 +759,46 @@ fn validate_hybrid_proxy(
             "hybrid_proxy requires at least one upstream block".to_string(),
         ));
     }
-    if let Some(StickyKeySpec::Header(h)) = &hp.sticky_key {
-        if h.trim().is_empty() || h.chars().any(char::is_whitespace) {
+    if let Some(pool_name) = &hp.pool_name {
+        if pool_name.trim().is_empty() || pool_name.chars().any(char::is_whitespace) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "Invalid hybrid_proxy pool_name '{}'",
+                pool_name
+            )));
+        }
+        if strict_gitops && looks_like_plaintext_secret(pool_name) {
+            return Err(FluxgateError::ConfigValidation(
+                "--strict-gitops rejected suspected secret literal in hybrid_proxy pool_name"
+                    .to_string(),
+            ));
+        }
+    }
+    if hp.latency_target_ms < 1 {
+        return Err(FluxgateError::ConfigValidation(
+            "hybrid_proxy latency_target must be >= 1ms".to_string(),
+        ));
+    }
+    if let Some(hc) = &hp.health_check {
+        validate_hybrid_health_check(hc, "hybrid_proxy", strict_gitops)?;
+    }
+    match &hp.sticky_key {
+        Some(StickyKeySpec::Header(h))
+            if h.trim().is_empty() || h.chars().any(char::is_whitespace) =>
+        {
             return Err(FluxgateError::ConfigValidation(format!(
                 "Invalid sticky_key header name '{}'",
                 h
             )));
         }
+        Some(StickyKeySpec::Cookie(c))
+            if c.trim().is_empty() || c.chars().any(char::is_whitespace) =>
+        {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "Invalid sticky_key cookie name '{}'",
+                c
+            )));
+        }
+        _ => {}
     }
 
     let mut names = HashSet::new();
@@ -734,6 +824,13 @@ fn validate_hybrid_proxy(
             validate_rewrite_host(rh, strict_gitops)?;
         }
         validate_transport(&up.transport)?;
+        if let Some(hc) = &up.health_check {
+            validate_hybrid_health_check(
+                hc,
+                &format!("hybrid upstream '{}'", up.name),
+                strict_gitops,
+            )?;
+        }
 
         if up.connect_timeout_ms == 0 {
             return Err(FluxgateError::ConfigValidation(format!(

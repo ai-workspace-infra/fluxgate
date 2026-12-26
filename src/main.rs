@@ -9,6 +9,7 @@ use fluxgate::config::{
     TlsConfig, ValidateOptions, DEFAULT_H2_CONNECTION_WINDOW_SIZE, DEFAULT_H2_STREAM_WINDOW_SIZE,
     DEFAULT_IDLE_TIMEOUT_SECS, DEFAULT_MAX_H2_STREAMS,
 };
+use fluxgate::hybrid::HybridHealthCheckService;
 use fluxgate::l4::router::{shared_router, L4Router, SharedL4Router};
 use fluxgate::l4::L4AcceptService;
 use fluxgate::metrics::{CloudflareHyperdrivePoller, MetricsRegistry, MetricsService};
@@ -565,6 +566,7 @@ fn main() {
                     MetricsService {
                         addr: addr.clone(),
                         registry: reg.clone(),
+                        router: Some(router.clone()),
                     },
                 );
                 server.add_service(svc);
@@ -575,6 +577,15 @@ fn main() {
                     ));
                 }
             }
+
+            server.add_service(background_service(
+                "Fluxgate Active Health Checker",
+                HybridHealthCheckService::new(
+                    router.clone(),
+                    secret_store.clone(),
+                    metrics_registry.clone(),
+                ),
+            ));
 
             let vault_client = if let Some(vault_cfg) = &cfg.global.vault {
                 match VaultClient::new_unauthenticated(vault_cfg) {
