@@ -10,6 +10,16 @@ Application Git tags (for example `v0.2.1`) and the Helm chart version are maint
 ## [0.2.2] - Unreleased
 
 ### Added
+- **API Gateway filters (Stage G1)**: declarative `surface_guard` (explicit `deny_prefix`
+  list plus `preset core_v1` = `/v1/internal*`, `/v1/introspect*`) answering `403` and
+  offline `oidc_jwks` (RS256/ES256 Bearer verification against an `ArcSwap`-cached JWKS with
+  ETag conditional refresh, TTL expiry and rate-limited unknown-`kid` refresh) answering
+  `401` + `WWW-Authenticate: Bearer`. Both return the Core API v1 Unified Error Envelope with
+  `X-Request-Id` before any upstream is selected, work at site or `handle`/`handle_path`
+  level, hot-reload via the router `ArcSwap`, never log bearer tokens, and
+  `validate --strict-gitops --offline` performs no network I/O. New Prometheus counters:
+  `fluxgate_surface_guard_denied_total`, `fluxgate_oidc_jwks_requests_total`,
+  `fluxgate_oidc_jwks_refresh_total`. Example: `examples/conf.d/api-gateway-filters.example.conf`.
 - **L4 SNI split on a shared public TCP port (typically 443)** via global `l4_split { ... }`.
   Peeks TLS ClientHello SNI without modifying bytes; REALITY `server_names` are
   byte-passthrough'd to a local Xray inbound; other SNIs are loopback-forwarded to

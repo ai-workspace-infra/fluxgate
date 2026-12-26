@@ -34,6 +34,9 @@ pub struct MetricsRegistry {
     latency_by_route: Mutex<HashMap<(String, String), RouteSeries>>,
     upstream_errors: Mutex<HashMap<String, u64>>,
     hybrid_fallbacks: Mutex<HashMap<(String, String), u64>>,
+    surface_guard_denied: Mutex<HashMap<(String, String), u64>>,
+    oidc_jwks_requests: Mutex<HashMap<(String, String, String), u64>>,
+    oidc_jwks_refresh: Mutex<HashMap<(String, String), u64>>,
     vault_sync: Mutex<HashMap<String, VaultMetricState>>,
     config_reload_success: AtomicI64,
     config_last_reload_unix: AtomicI64,
@@ -78,6 +81,9 @@ impl MetricsRegistry {
             latency_by_route: Mutex::new(HashMap::new()),
             upstream_errors: Mutex::new(HashMap::new()),
             hybrid_fallbacks: Mutex::new(HashMap::new()),
+            surface_guard_denied: Mutex::new(HashMap::new()),
+            oidc_jwks_requests: Mutex::new(HashMap::new()),
+            oidc_jwks_refresh: Mutex::new(HashMap::new()),
             vault_sync: Mutex::new(HashMap::new()),
             config_reload_success: AtomicI64::new(1),
             config_last_reload_unix: AtomicI64::new(now_unix),
@@ -126,6 +132,30 @@ impl MetricsRegistry {
     pub fn record_hybrid_fallback(&self, upstream: &str, reason: &str) {
         if let Ok(mut map) = self.hybrid_fallbacks.lock() {
             *map.entry((upstream.to_string(), reason.to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_surface_guard_denied(&self, host: &str, prefix: &str) {
+        let h = if host.is_empty() { "unknown" } else { host };
+        let host_clean = h.split(':').next().unwrap_or(h).to_ascii_lowercase();
+        if let Ok(mut map) = self.surface_guard_denied.lock() {
+            *map.entry((host_clean, prefix.to_string())).or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_oidc_jwks_result(&self, host: &str, result: &str, reason: &str) {
+        let h = if host.is_empty() { "unknown" } else { host };
+        let host_clean = h.split(':').next().unwrap_or(h).to_ascii_lowercase();
+        if let Ok(mut map) = self.oidc_jwks_requests.lock() {
+            *map.entry((host_clean, result.to_string(), reason.to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_oidc_jwks_refresh(&self, issuer: &str, result: &str) {
+        if let Ok(mut map) = self.oidc_jwks_refresh.lock() {
+            *map.entry((issuer.to_string(), result.to_string()))
                 .or_insert(0) += 1;
         }
     }
@@ -291,6 +321,58 @@ impl MetricsRegistry {
                     "fluxgate_hybrid_fallback_total{{upstream=\"{}\",reason=\"{}\"}} {}",
                     escape_label(upstream),
                     escape_label(reason),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_surface_guard_denied_total Total requests blocked by surface_guard."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_surface_guard_denied_total counter");
+        if let Ok(sg) = self.surface_guard_denied.lock() {
+            for ((host, prefix), count) in sg.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_surface_guard_denied_total{{host=\"{}\",prefix=\"{}\"}} {}",
+                    escape_label(host),
+                    escape_label(prefix),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_oidc_jwks_requests_total Total oidc_jwks verification decisions."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_oidc_jwks_requests_total counter");
+        if let Ok(reqs) = self.oidc_jwks_requests.lock() {
+            for ((host, result, reason), count) in reqs.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_oidc_jwks_requests_total{{host=\"{}\",result=\"{}\",reason=\"{}\"}} {}",
+                    escape_label(host),
+                    escape_label(result),
+                    escape_label(reason),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_oidc_jwks_refresh_total Total JWKS cache refresh attempts."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_oidc_jwks_refresh_total counter");
+        if let Ok(refs) = self.oidc_jwks_refresh.lock() {
+            for ((issuer, result), count) in refs.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_oidc_jwks_refresh_total{{issuer=\"{}\",result=\"{}\"}} {}",
+                    escape_label(issuer),
+                    escape_label(result),
                     count
                 );
             }
@@ -631,6 +713,10 @@ mod tests {
         reg.inc_active();
         reg.record_request("jp-xconnect-01.svc.plus:443", "xhttp", 200, 0.012);
         reg.record_upstream_error("/dev/shm/xray.sock");
+        reg.record_surface_guard_denied("api.svc.plus:443", "/v1/internal");
+        reg.record_oidc_jwks_result("api.svc.plus:443", "allow", "ok");
+        reg.record_oidc_jwks_result("api.svc.plus:443", "deny", "expired");
+        reg.record_oidc_jwks_refresh("https://accounts.example.invalid", "updated");
         reg.dec_active();
 
         let text = reg.render_prometheus();
@@ -640,6 +726,18 @@ mod tests {
             "fluxgate_http_requests_total{host=\"jp-xconnect-01.svc.plus\",route=\"xhttp\",status=\"200\"} 1"
         ));
         assert!(text.contains("fluxgate_upstream_errors_total{upstream=\"/dev/shm/xray.sock\"} 1"));
+        assert!(text.contains(
+            "fluxgate_surface_guard_denied_total{host=\"api.svc.plus\",prefix=\"/v1/internal\"} 1"
+        ));
+        assert!(text.contains(
+            "fluxgate_oidc_jwks_requests_total{host=\"api.svc.plus\",result=\"allow\",reason=\"ok\"} 1"
+        ));
+        assert!(text.contains(
+            "fluxgate_oidc_jwks_requests_total{host=\"api.svc.plus\",result=\"deny\",reason=\"expired\"} 1"
+        ));
+        assert!(text.contains(
+            "fluxgate_oidc_jwks_refresh_total{issuer=\"https://accounts.example.invalid\",result=\"updated\"} 1"
+        ));
     }
 }
 

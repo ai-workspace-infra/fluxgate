@@ -412,6 +412,109 @@ fn validate_directive(
                 ));
             }
         }
+        Directive::SurfaceGuard(sg) => {
+            validate_surface_guard(sg)?;
+        }
+        Directive::OidcJwks(jwks) => {
+            validate_oidc_jwks(jwks, strict_gitops)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_surface_guard(sg: &SurfaceGuardConfig) -> Result<()> {
+    if let Some(preset) = sg.preset.as_deref() {
+        if !crate::filters::surface_guard::is_supported_preset(preset) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "Unsupported surface_guard preset '{}' (supported: core_v1)",
+                preset
+            )));
+        }
+    }
+    if sg.preset.is_none() && sg.deny_prefixes.is_empty() {
+        return Err(FluxgateError::ConfigValidation(
+            "surface_guard requires a preset or at least one deny_prefix".to_string(),
+        ));
+    }
+    for prefix in &sg.deny_prefixes {
+        if !prefix.starts_with('/') || prefix.chars().any(char::is_whitespace) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "surface_guard deny_prefix must start with '/' and contain no whitespace, got '{}'",
+                prefix
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_oidc_jwks(jwks: &OidcJwksConfig, strict_gitops: bool) -> Result<()> {
+    // Pure offline syntax/schema check — never issues live HTTP requests.
+    let parsed_url = url::Url::parse(&jwks.jwks_url).map_err(|e| {
+        FluxgateError::ConfigValidation(format!(
+            "Invalid oidc_jwks jwks_url '{}': {}",
+            jwks.jwks_url, e
+        ))
+    })?;
+    if !matches!(parsed_url.scheme(), "http" | "https") || parsed_url.host_str().is_none() {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "oidc_jwks jwks_url '{}' must be a valid http(s) URL with a host",
+            jwks.jwks_url
+        )));
+    }
+    if strict_gitops
+        && (!parsed_url.username().is_empty()
+            || parsed_url.password().is_some()
+            || looks_like_plaintext_secret(&jwks.jwks_url))
+    {
+        return Err(FluxgateError::ConfigValidation(
+            "--strict-gitops rejected embedded credentials in oidc_jwks jwks_url".to_string(),
+        ));
+    }
+    if jwks.issuer.trim().is_empty() || jwks.issuer.chars().any(char::is_whitespace) {
+        return Err(FluxgateError::ConfigValidation(format!(
+            "Invalid oidc_jwks issuer '{}'",
+            jwks.issuer
+        )));
+    }
+    if strict_gitops && looks_like_plaintext_secret(&jwks.issuer) {
+        return Err(FluxgateError::ConfigValidation(
+            "--strict-gitops rejected suspected secret literal in oidc_jwks issuer".to_string(),
+        ));
+    }
+    if jwks.audiences.is_empty() {
+        return Err(FluxgateError::ConfigValidation(
+            "oidc_jwks requires at least one audience".to_string(),
+        ));
+    }
+    for aud in &jwks.audiences {
+        if aud.trim().is_empty() {
+            return Err(FluxgateError::ConfigValidation(
+                "oidc_jwks audience entries cannot be empty".to_string(),
+            ));
+        }
+        if strict_gitops && looks_like_plaintext_secret(aud) {
+            return Err(FluxgateError::ConfigValidation(
+                "--strict-gitops rejected suspected secret literal in oidc_jwks audience"
+                    .to_string(),
+            ));
+        }
+    }
+    if jwks.cache_ttl_secs < 1 {
+        return Err(FluxgateError::ConfigValidation(
+            "oidc_jwks cache_ttl must be at least 1s".to_string(),
+        ));
+    }
+    for prefix in jwks
+        .include_prefixes
+        .iter()
+        .chain(jwks.exclude_prefixes.iter())
+    {
+        if !prefix.starts_with('/') || prefix.chars().any(char::is_whitespace) {
+            return Err(FluxgateError::ConfigValidation(format!(
+                "oidc_jwks path prefix must start with '/' and contain no whitespace, got '{}'",
+                prefix
+            )));
+        }
     }
     Ok(())
 }

@@ -2,6 +2,7 @@ pub mod acme;
 pub mod cli;
 pub mod config;
 pub mod error;
+pub mod filters;
 pub mod hybrid;
 pub mod l4;
 pub mod metrics;

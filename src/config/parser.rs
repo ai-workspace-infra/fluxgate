@@ -853,6 +853,14 @@ impl Parser {
                     let hp = self.parse_hybrid_proxy(cursor, tok)?;
                     directives.push(Directive::HybridProxy(hp));
                 }
+                "surface_guard" => {
+                    let sg = self.parse_surface_guard(cursor, tok)?;
+                    directives.push(Directive::SurfaceGuard(sg));
+                }
+                "oidc_jwks" => {
+                    let jwks = self.parse_oidc_jwks(cursor, tok)?;
+                    directives.push(Directive::OidcJwks(jwks));
+                }
                 "respond" => {
                     let body = cursor.expect_word("respond body")?.kind_word();
                     let status = if let Some(TokenKind::Word(s)) = cursor.peek_kind() {
@@ -1046,6 +1054,14 @@ impl Parser {
                     };
                     directives.push(Directive::Respond(RespondConfig { body, status }));
                 }
+                "surface_guard" => {
+                    let sg = self.parse_surface_guard(cursor, tok)?;
+                    directives.push(Directive::SurfaceGuard(sg));
+                }
+                "oidc_jwks" => {
+                    let jwks = self.parse_oidc_jwks(cursor, tok)?;
+                    directives.push(Directive::OidcJwks(jwks));
+                }
                 other => {
                     return Err(FluxgateError::ConfigSyntax {
                         file: tok.file,
@@ -1230,6 +1246,179 @@ impl Parser {
             }
         }
         Ok(())
+    }
+
+    fn parse_surface_guard(
+        &self,
+        cursor: &mut TokenCursor,
+        open_tok: Token,
+    ) -> Result<SurfaceGuardConfig> {
+        cursor.expect(TokenKind::OpenBrace, "open brace '{' for surface_guard")?;
+        let mut cfg = SurfaceGuardConfig::default();
+
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                return Ok(cfg);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let sub_tok = cursor.next().unwrap();
+            match sub_tok.kind_word().as_str() {
+                "preset" => {
+                    cfg.preset = Some(cursor.expect_word("surface_guard preset")?.kind_word());
+                }
+                "deny_prefix" => {
+                    let mut count = 0usize;
+                    while let Some(pk) = cursor.peek_kind() {
+                        if *pk == TokenKind::Newline || *pk == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(p) = pk {
+                            cfg.deny_prefixes.push(p.clone());
+                            cursor.next();
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if count == 0 {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: sub_tok.file,
+                            line: sub_tok.line,
+                            msg: "deny_prefix requires at least one path prefix".to_string(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: sub_tok.file,
+                        line: sub_tok.line,
+                        msg: format!("Unrecognized surface_guard sub-directive '{}'", other),
+                    });
+                }
+            }
+        }
+
+        Err(FluxgateError::ConfigSyntax {
+            file: open_tok.file,
+            line: open_tok.line,
+            msg: "Unclosed surface_guard block, expected '}'".to_string(),
+        })
+    }
+
+    fn parse_oidc_jwks(&self, cursor: &mut TokenCursor, open_tok: Token) -> Result<OidcJwksConfig> {
+        cursor.expect(TokenKind::OpenBrace, "open brace '{' for oidc_jwks")?;
+        let mut cfg = OidcJwksConfig::default();
+
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                return Ok(cfg);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+            let sub_tok = cursor.next().unwrap();
+            match sub_tok.kind_word().as_str() {
+                "jwks_url" => {
+                    cfg.jwks_url = cursor.expect_word("oidc_jwks jwks_url")?.kind_word();
+                }
+                "issuer" => {
+                    cfg.issuer = cursor.expect_word("oidc_jwks issuer")?.kind_word();
+                }
+                "audience" => {
+                    let mut count = 0usize;
+                    while let Some(ak) = cursor.peek_kind() {
+                        if *ak == TokenKind::Newline || *ak == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(a) = ak {
+                            cfg.audiences.push(a.clone());
+                            cursor.next();
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if count == 0 {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: sub_tok.file,
+                            line: sub_tok.line,
+                            msg: "audience requires at least one value".to_string(),
+                        });
+                    }
+                }
+                "cache_ttl" => {
+                    let dur_tok = cursor.expect_word("oidc_jwks cache_ttl (e.g. 300s, 5m)")?;
+                    cfg.cache_ttl_secs = parse_duration_secs(&dur_tok)?;
+                }
+                "clock_skew" => {
+                    let dur_tok = cursor.expect_word("oidc_jwks clock_skew (e.g. 30s)")?;
+                    cfg.clock_skew_secs = parse_duration_secs(&dur_tok)?;
+                }
+                "include_prefix" => {
+                    let mut count = 0usize;
+                    while let Some(pk) = cursor.peek_kind() {
+                        if *pk == TokenKind::Newline || *pk == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(p) = pk {
+                            cfg.include_prefixes.push(p.clone());
+                            cursor.next();
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if count == 0 {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: sub_tok.file,
+                            line: sub_tok.line,
+                            msg: "include_prefix requires at least one path prefix".to_string(),
+                        });
+                    }
+                }
+                "exclude_prefix" => {
+                    let mut count = 0usize;
+                    while let Some(pk) = cursor.peek_kind() {
+                        if *pk == TokenKind::Newline || *pk == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(p) = pk {
+                            cfg.exclude_prefixes.push(p.clone());
+                            cursor.next();
+                            count += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if count == 0 {
+                        return Err(FluxgateError::ConfigSyntax {
+                            file: sub_tok.file,
+                            line: sub_tok.line,
+                            msg: "exclude_prefix requires at least one path prefix".to_string(),
+                        });
+                    }
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: sub_tok.file,
+                        line: sub_tok.line,
+                        msg: format!("Unrecognized oidc_jwks sub-directive '{}'", other),
+                    });
+                }
+            }
+        }
+
+        Err(FluxgateError::ConfigSyntax {
+            file: open_tok.file,
+            line: open_tok.line,
+            msg: "Unclosed oidc_jwks block, expected '}'".to_string(),
+        })
     }
 
     fn parse_hybrid_proxy(

@@ -189,6 +189,39 @@ pub enum Directive {
     ReverseProxy(ReverseProxyConfig),
     HybridProxy(HybridProxyConfig),
     Respond(RespondConfig),
+    SurfaceGuard(SurfaceGuardConfig),
+    OidcJwks(OidcJwksConfig),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SurfaceGuardConfig {
+    pub preset: Option<String>,
+    pub deny_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcJwksConfig {
+    pub jwks_url: String,
+    pub issuer: String,
+    pub audiences: Vec<String>,
+    pub cache_ttl_secs: u64,
+    pub clock_skew_secs: u64,
+    pub include_prefixes: Vec<String>,
+    pub exclude_prefixes: Vec<String>,
+}
+
+impl Default for OidcJwksConfig {
+    fn default() -> Self {
+        Self {
+            jwks_url: String::new(),
+            issuer: String::new(),
+            audiences: Vec::new(),
+            cache_ttl_secs: 300,
+            clock_skew_secs: 30,
+            include_prefixes: Vec::new(),
+            exclude_prefixes: Vec::new(),
+        }
+    }
 }
 
 pub const DEFAULT_H2_STREAM_WINDOW_SIZE: u32 = 4 * 1024 * 1024;
