@@ -10,6 +10,12 @@ Application Git tags (for example `v0.2.1`) and the Helm chart version are maint
 ## [0.2.2] - Unreleased
 
 ### Added
+- **Active upstream health checking and dynamic scheduling (`hybrid_proxy`)**:
+  - Added `health_check { path, method, interval, timeout, unhealthy_threshold, healthy_threshold, expected_status, passive_fail_threshold, slow_start }` and `health_check off` at pool or upstream scope, backed by a single deduplicating `HybridHealthCheckService` supporting HTTP/HTTPS (with SNI), TCP, and UDS probes and zero task leaks across `ArcSwap` hot reloads.
+  - Added `mode dynamic_weighted` (EWMA latency + in-flight load-adjusted weighting) and `mode p2c_ewma` (Power of Two Choices minimizing latency/in-flight cost), plus `sticky_key cookie(<Name>)`, `pool_name`, and `latency_target`.
+  - Added passive circuit-breaker ejection (only for `connect_error`, `upstream_error`, and `429`/`5xx`, never `404`/`3xx`/`403` or header fallback) and linear `slow_start` recovery ramp.
+  - Exposed `/status/upstreams` JSON on the metrics listener and Prometheus metrics: `fluxgate_upstream_health_status`, `fluxgate_upstream_health_probes_total`, `fluxgate_upstream_health_probe_latency_seconds`, `fluxgate_upstream_ewma_latency_seconds`, `fluxgate_upstream_effective_weight`, `fluxgate_upstream_in_flight`, and `fluxgate_hybrid_scheduling_total`.
+  - Bumped Helm chart version to `0.3.2` and aligned default `image.repository` to `ghcr.io/shipyard-platform/fluxgate`.
 - **API Gateway filters (Stage G1)**: declarative `surface_guard` (explicit `deny_prefix`
   list plus `preset core_v1` = `/v1/internal*`, `/v1/introspect*`) answering `403` and
   offline `oidc_jwks` (RS256/ES256 Bearer verification against an `ArcSwap`-cached JWKS with

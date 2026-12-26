@@ -1,3 +1,5 @@
+use crate::proxy::CompiledRouter;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use pingora::server::ShutdownWatch;
 use pingora::services::background::BackgroundService;
@@ -34,6 +36,13 @@ pub struct MetricsRegistry {
     latency_by_route: Mutex<HashMap<(String, String), RouteSeries>>,
     upstream_errors: Mutex<HashMap<String, u64>>,
     hybrid_fallbacks: Mutex<HashMap<(String, String), u64>>,
+    hybrid_scheduling: Mutex<HashMap<(String, String, String), u64>>,
+    upstream_health_status: Mutex<HashMap<(String, String), bool>>,
+    upstream_health_probes: Mutex<HashMap<(String, String, String), u64>>,
+    upstream_health_probe_latency: Mutex<HashMap<(String, String), f64>>,
+    upstream_ewma_latency: Mutex<HashMap<(String, String), f64>>,
+    upstream_effective_weight: Mutex<HashMap<(String, String), u64>>,
+    upstream_in_flight: Mutex<HashMap<(String, String), u64>>,
     surface_guard_denied: Mutex<HashMap<(String, String), u64>>,
     oidc_jwks_requests: Mutex<HashMap<(String, String, String), u64>>,
     oidc_jwks_refresh: Mutex<HashMap<(String, String), u64>>,
@@ -83,6 +92,13 @@ impl MetricsRegistry {
             latency_by_route: Mutex::new(HashMap::new()),
             upstream_errors: Mutex::new(HashMap::new()),
             hybrid_fallbacks: Mutex::new(HashMap::new()),
+            hybrid_scheduling: Mutex::new(HashMap::new()),
+            upstream_health_status: Mutex::new(HashMap::new()),
+            upstream_health_probes: Mutex::new(HashMap::new()),
+            upstream_health_probe_latency: Mutex::new(HashMap::new()),
+            upstream_ewma_latency: Mutex::new(HashMap::new()),
+            upstream_effective_weight: Mutex::new(HashMap::new()),
+            upstream_in_flight: Mutex::new(HashMap::new()),
             surface_guard_denied: Mutex::new(HashMap::new()),
             oidc_jwks_requests: Mutex::new(HashMap::new()),
             oidc_jwks_refresh: Mutex::new(HashMap::new()),
@@ -137,6 +153,54 @@ impl MetricsRegistry {
         if let Ok(mut map) = self.hybrid_fallbacks.lock() {
             *map.entry((upstream.to_string(), reason.to_string()))
                 .or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_hybrid_scheduling(&self, pool: &str, upstream: &str, mode: &str) {
+        if let Ok(mut map) = self.hybrid_scheduling.lock() {
+            *map.entry((pool.to_string(), upstream.to_string(), mode.to_string()))
+                .or_insert(0) += 1;
+        }
+    }
+
+    pub fn record_upstream_health_probe(
+        &self,
+        pool: &str,
+        upstream: &str,
+        ok: bool,
+        rtt_secs: f64,
+    ) {
+        let result = if ok { "ok" } else { "fail" };
+        if let Ok(mut map) = self.upstream_health_probes.lock() {
+            *map.entry((pool.to_string(), upstream.to_string(), result.to_string()))
+                .or_insert(0) += 1;
+        }
+        if let Ok(mut map) = self.upstream_health_probe_latency.lock() {
+            map.insert((pool.to_string(), upstream.to_string()), rtt_secs);
+        }
+    }
+
+    pub fn update_upstream_runtime_metrics(
+        &self,
+        pool: &str,
+        upstream: &str,
+        healthy: bool,
+        ewma_secs: f64,
+        effective_weight: u64,
+        in_flight: u64,
+    ) {
+        let key = (pool.to_string(), upstream.to_string());
+        if let Ok(mut map) = self.upstream_health_status.lock() {
+            map.insert(key.clone(), healthy);
+        }
+        if let Ok(mut map) = self.upstream_ewma_latency.lock() {
+            map.insert(key.clone(), ewma_secs);
+        }
+        if let Ok(mut map) = self.upstream_effective_weight.lock() {
+            map.insert(key.clone(), effective_weight);
+        }
+        if let Ok(mut map) = self.upstream_in_flight.lock() {
+            map.insert(key, in_flight);
         }
     }
 
@@ -342,6 +406,130 @@ impl MetricsRegistry {
                     "fluxgate_hybrid_fallback_total{{upstream=\"{}\",reason=\"{}\"}} {}",
                     escape_label(upstream),
                     escape_label(reason),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_hybrid_scheduling_total Total hybrid_proxy upstream selections by pool, upstream, and mode."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_hybrid_scheduling_total counter");
+        if let Ok(sched) = self.hybrid_scheduling.lock() {
+            for ((pool, upstream, mode), count) in sched.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_hybrid_scheduling_total{{pool=\"{}\",upstream=\"{}\",mode=\"{}\"}} {}",
+                    escape_label(pool),
+                    escape_label(upstream),
+                    escape_label(mode),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_upstream_health_status Current active health status per pool upstream (1=healthy, 0=unhealthy)."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_upstream_health_status gauge");
+        if let Ok(hs) = self.upstream_health_status.lock() {
+            for ((pool, upstream), healthy) in hs.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_upstream_health_status{{pool=\"{}\",upstream=\"{}\"}} {}",
+                    escape_label(pool),
+                    escape_label(upstream),
+                    if *healthy { 1 } else { 0 }
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_upstream_health_probes_total Total active health probes executed by pool, upstream, and result."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_upstream_health_probes_total counter");
+        if let Ok(hp) = self.upstream_health_probes.lock() {
+            for ((pool, upstream, result), count) in hp.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_upstream_health_probes_total{{pool=\"{}\",upstream=\"{}\",result=\"{}\"}} {}",
+                    escape_label(pool),
+                    escape_label(upstream),
+                    escape_label(result),
+                    count
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_upstream_health_probe_latency_seconds Last active health probe RTT in seconds."
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE fluxgate_upstream_health_probe_latency_seconds gauge"
+        );
+        if let Ok(pl) = self.upstream_health_probe_latency.lock() {
+            for ((pool, upstream), secs) in pl.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_upstream_health_probe_latency_seconds{{pool=\"{}\",upstream=\"{}\"}} {:.6}",
+                    escape_label(pool),
+                    escape_label(upstream),
+                    secs
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_upstream_ewma_latency_seconds EWMA upstream latency in seconds."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_upstream_ewma_latency_seconds gauge");
+        if let Ok(ew) = self.upstream_ewma_latency.lock() {
+            for ((pool, upstream), secs) in ew.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_upstream_ewma_latency_seconds{{pool=\"{}\",upstream=\"{}\"}} {:.6}",
+                    escape_label(pool),
+                    escape_label(upstream),
+                    secs
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_upstream_effective_weight Current dynamic effective scheduling weight per pool upstream."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_upstream_effective_weight gauge");
+        if let Ok(ew) = self.upstream_effective_weight.lock() {
+            for ((pool, upstream), weight) in ew.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_upstream_effective_weight{{pool=\"{}\",upstream=\"{}\"}} {}",
+                    escape_label(pool),
+                    escape_label(upstream),
+                    weight
+                );
+            }
+        }
+
+        let _ = writeln!(
+            out,
+            "# HELP fluxgate_upstream_in_flight Current in-flight requests per pool upstream."
+        );
+        let _ = writeln!(out, "# TYPE fluxgate_upstream_in_flight gauge");
+        if let Ok(infl) = self.upstream_in_flight.lock() {
+            for ((pool, upstream), count) in infl.iter() {
+                let _ = writeln!(
+                    out,
+                    "fluxgate_upstream_in_flight{{pool=\"{}\",upstream=\"{}\"}} {}",
+                    escape_label(pool),
+                    escape_label(upstream),
                     count
                 );
             }
@@ -700,6 +888,7 @@ fn read_resident_memory_bytes() -> Option<u64> {
 pub struct MetricsService {
     pub addr: String,
     pub registry: Arc<MetricsRegistry>,
+    pub router: Option<Arc<ArcSwap<CompiledRouter>>>,
 }
 
 #[async_trait]
@@ -725,6 +914,7 @@ impl BackgroundService for MetricsService {
                 accept_res = listener.accept() => {
                     if let Ok((mut stream, _)) = accept_res {
                         let reg = self.registry.clone();
+                        let router = self.router.clone();
                         tokio::spawn(async move {
                             let mut buf = [0u8; 1024];
                             let n = stream.read(&mut buf).await.unwrap_or(0);
@@ -737,6 +927,19 @@ impl BackgroundService for MetricsService {
                                     "HTTP/1.1 200 OK",
                                     "text/plain; charset=utf-8",
                                     "ok\n".to_string(),
+                                )
+                            } else if path == "/status/upstreams" {
+                                let json = match router {
+                                    Some(r) => {
+                                        let snap = r.load();
+                                        crate::hybrid::build_upstreams_status_json(&snap)
+                                    }
+                                    None => serde_json::json!({ "pools": [] }),
+                                };
+                                (
+                                    "HTTP/1.1 200 OK",
+                                    "application/json",
+                                    format!("{}\n", json),
                                 )
                             } else {
                                 (

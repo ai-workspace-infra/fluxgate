@@ -1748,18 +1748,24 @@ impl Parser {
         open_tok: Token,
     ) -> Result<HybridProxyConfig> {
         cursor.expect(TokenKind::OpenBrace, "open brace '{' for hybrid_proxy")?;
+        let mut pool_name = None;
         let mut mode = HybridMode::WeightedFailover;
         let mut sticky_key = None;
         let mut retry_safe_methods = Vec::new();
+        let mut latency_target_ms = DEFAULT_HYBRID_LATENCY_TARGET_MS;
+        let mut health_check = None;
         let mut upstreams = Vec::new();
 
         while let Some(kind) = cursor.peek_kind() {
             if *kind == TokenKind::CloseBrace {
                 cursor.next();
                 return Ok(HybridProxyConfig {
+                    pool_name,
                     mode,
                     sticky_key,
                     retry_safe_methods,
+                    latency_target_ms,
+                    health_check,
                     upstreams,
                 });
             }
@@ -1771,25 +1777,41 @@ impl Parser {
             let sub_tok = cursor.next().unwrap();
             let sub_word = sub_tok.kind_word();
             match sub_word.as_str() {
+                "pool_name" => {
+                    let name_tok = cursor.expect_word("hybrid_proxy pool_name")?;
+                    pool_name = Some(name_tok.kind_word());
+                }
                 "mode" => {
-                    let mode_tok = cursor.expect_word("hybrid_proxy mode (weighted_failover)")?;
+                    let mode_tok = cursor.expect_word(
+                        "hybrid_proxy mode (weighted_failover|dynamic_weighted|p2c_ewma)",
+                    )?;
                     match mode_tok.kind_word().as_str() {
                         "weighted_failover" => mode = HybridMode::WeightedFailover,
+                        "dynamic_weighted" => mode = HybridMode::DynamicWeighted,
+                        "p2c_ewma" => mode = HybridMode::P2cEwma,
                         other => {
                             return Err(FluxgateError::ConfigSyntax {
                                 file: mode_tok.file,
                                 line: mode_tok.line,
                                 msg: format!(
-                                    "Unsupported hybrid_proxy mode '{}', expected 'weighted_failover'",
+                                    "Unsupported hybrid_proxy mode '{}', expected 'weighted_failover', 'dynamic_weighted', or 'p2c_ewma'",
                                     other
                                 ),
                             });
                         }
                     }
                 }
+                "latency_target" => {
+                    let d_tok = cursor.expect_word("latency_target (e.g. 200ms, 1s)")?;
+                    latency_target_ms = parse_duration_millis(&d_tok)?;
+                }
+                "health_check" => {
+                    health_check = Some(self.parse_hybrid_health_check(cursor, &sub_tok)?);
+                }
                 "sticky_key" => {
-                    let sk_tok =
-                        cursor.expect_word("sticky_key spec (header(<Name>)|client_ip|path)")?;
+                    let sk_tok = cursor.expect_word(
+                        "sticky_key spec (header(<Name>)|cookie(<Name>)|client_ip|path)",
+                    )?;
                     sticky_key = Some(parse_sticky_key(&sk_tok)?);
                 }
                 "retry_safe_methods" => {
@@ -1834,6 +1856,144 @@ impl Parser {
         })
     }
 
+    fn parse_hybrid_health_check(
+        &self,
+        cursor: &mut TokenCursor,
+        open_tok: &Token,
+    ) -> Result<HybridHealthCheckConfig> {
+        if let Some(TokenKind::Word(w)) = cursor.peek_kind() {
+            if w.eq_ignore_ascii_case("off") || w.eq_ignore_ascii_case("disabled") {
+                cursor.next();
+                return Ok(HybridHealthCheckConfig::disabled());
+            }
+        }
+
+        cursor.expect(
+            TokenKind::OpenBrace,
+            "open brace '{' or 'off' for health_check",
+        )?;
+        let mut hc = HybridHealthCheckConfig::default();
+
+        while let Some(kind) = cursor.peek_kind() {
+            if *kind == TokenKind::CloseBrace {
+                cursor.next();
+                return Ok(hc);
+            }
+            if *kind == TokenKind::Newline {
+                cursor.next();
+                continue;
+            }
+
+            let h_tok = cursor.next().unwrap();
+            match h_tok.kind_word().as_str() {
+                "path" => {
+                    let p_tok = cursor.expect_word("health_check path (e.g. /healthz)")?;
+                    hc.path = Some(p_tok.kind_word());
+                }
+                "method" => {
+                    let m_tok = cursor.expect_word("health_check method (GET|HEAD)")?;
+                    match m_tok.kind_word().to_ascii_uppercase().as_str() {
+                        "GET" => hc.method = HealthCheckMethod::Get,
+                        "HEAD" => hc.method = HealthCheckMethod::Head,
+                        other => {
+                            return Err(FluxgateError::ConfigSyntax {
+                                file: m_tok.file,
+                                line: m_tok.line,
+                                msg: format!(
+                                    "Unsupported health_check method '{}', expected GET or HEAD",
+                                    other
+                                ),
+                            });
+                        }
+                    }
+                }
+                "interval" => {
+                    let d_tok = cursor.expect_word("health_check interval (e.g. 10s, 60s)")?;
+                    hc.interval_ms = parse_duration_millis(&d_tok)?;
+                }
+                "timeout" => {
+                    let d_tok = cursor.expect_word("health_check timeout (e.g. 2s, 1500ms)")?;
+                    hc.timeout_ms = parse_duration_millis(&d_tok)?;
+                }
+                "unhealthy_threshold" => {
+                    let n_tok = cursor.expect_word("unhealthy_threshold integer")?;
+                    let raw = n_tok.kind_word();
+                    hc.unhealthy_threshold =
+                        raw.parse::<u32>()
+                            .map_err(|_| FluxgateError::ConfigSyntax {
+                                file: n_tok.file,
+                                line: n_tok.line,
+                                msg: format!("Invalid unhealthy_threshold '{}'", raw),
+                            })?;
+                }
+                "healthy_threshold" => {
+                    let n_tok = cursor.expect_word("healthy_threshold integer")?;
+                    let raw = n_tok.kind_word();
+                    hc.healthy_threshold =
+                        raw.parse::<u32>()
+                            .map_err(|_| FluxgateError::ConfigSyntax {
+                                file: n_tok.file,
+                                line: n_tok.line,
+                                msg: format!("Invalid healthy_threshold '{}'", raw),
+                            })?;
+                }
+                "expected_status" => {
+                    hc.expected_status.clear();
+                    while let Some(sk) = cursor.peek_kind() {
+                        if *sk == TokenKind::Newline || *sk == TokenKind::CloseBrace {
+                            break;
+                        }
+                        if let TokenKind::Word(code_str) = sk {
+                            let code = code_str.parse::<u16>().map_err(|_| {
+                                let bad = cursor.current().unwrap();
+                                FluxgateError::ConfigSyntax {
+                                    file: bad.file.clone(),
+                                    line: bad.line,
+                                    msg: format!(
+                                        "Invalid HTTP status code '{}' in expected_status",
+                                        code_str
+                                    ),
+                                }
+                            })?;
+                            hc.expected_status.push(code);
+                            cursor.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                "passive_fail_threshold" => {
+                    let n_tok = cursor.expect_word("passive_fail_threshold integer")?;
+                    let raw = n_tok.kind_word();
+                    hc.passive_fail_threshold =
+                        raw.parse::<u32>()
+                            .map_err(|_| FluxgateError::ConfigSyntax {
+                                file: n_tok.file,
+                                line: n_tok.line,
+                                msg: format!("Invalid passive_fail_threshold '{}'", raw),
+                            })?;
+                }
+                "slow_start" => {
+                    let d_tok = cursor.expect_word("health_check slow_start (e.g. 30s)")?;
+                    hc.slow_start_ms = parse_duration_millis(&d_tok)?;
+                }
+                other => {
+                    return Err(FluxgateError::ConfigSyntax {
+                        file: h_tok.file,
+                        line: h_tok.line,
+                        msg: format!("Unrecognized health_check directive '{}'", other),
+                    });
+                }
+            }
+        }
+
+        Err(FluxgateError::ConfigSyntax {
+            file: open_tok.file.clone(),
+            line: open_tok.line,
+            msg: "Unclosed health_check block, expected '}'".to_string(),
+        })
+    }
+
     fn parse_hybrid_upstream(&self, cursor: &mut TokenCursor) -> Result<HybridUpstreamConfig> {
         let name = cursor.expect_word("hybrid upstream name")?.kind_word();
         let target_tok = cursor.expect_word("hybrid upstream address or URL")?;
@@ -1855,6 +2015,7 @@ impl Parser {
         let mut fallback_on_headers = Vec::new();
         let mut headers_up = Vec::new();
         let mut flush_interval = -1;
+        let mut health_check = None;
 
         if cursor.peek_kind() == Some(&TokenKind::OpenBrace) {
             cursor.next(); // consume '{'
@@ -1995,6 +2156,9 @@ impl Parser {
                     "transport" => {
                         self.parse_transport_http_block(cursor, &mut transport)?;
                     }
+                    "health_check" => {
+                        health_check = Some(self.parse_hybrid_health_check(cursor, &u_tok)?);
+                    }
                     other => {
                         return Err(FluxgateError::ConfigSyntax {
                             file: u_tok.file,
@@ -2020,6 +2184,7 @@ impl Parser {
             flush_interval,
             transport,
             rewrite_host,
+            health_check,
         })
     }
 
@@ -2457,11 +2622,25 @@ fn parse_sticky_key(tok: &Token) -> Result<StickyKeySpec> {
         }
         return Ok(StickyKeySpec::Header(h.to_string()));
     }
+    if let Some(inner) = raw
+        .strip_prefix("cookie(")
+        .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let c = inner.trim();
+        if c.is_empty() {
+            return Err(FluxgateError::ConfigSyntax {
+                file: tok.file.clone(),
+                line: tok.line,
+                msg: "cookie(...) sticky_key requires a non-empty cookie name".to_string(),
+            });
+        }
+        return Ok(StickyKeySpec::Cookie(c.to_string()));
+    }
     Err(FluxgateError::ConfigSyntax {
         file: tok.file.clone(),
         line: tok.line,
         msg: format!(
-            "Invalid sticky_key '{}': expected header(<Name>), client_ip, or path",
+            "Invalid sticky_key '{}': expected header(<Name>), cookie(<Name>), client_ip, or path",
             raw
         ),
     })
